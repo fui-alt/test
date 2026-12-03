@@ -165,8 +165,8 @@ impl Session {
         let index = auth["session_index"].as_u64().or_else(|| auth["session_index"].as_str()?.parse().ok()).unwrap_or(0);
         let s = Self::new(auth["cookie"].as_str()?.to_owned(), index as u32, auth["channel_syncid"].as_str().map(str::to_owned));
         log::info!("signed-in session carried over from the previous version");
-        if s.save(data_dir) {
-            if Self::forget_plain(data_dir).is_err() { log::warn!("legacy session cleanup incomplete"); }
+        if s.save(data_dir) && Self::forget_plain(data_dir).is_err() {
+            log::warn!("legacy session cleanup incomplete");
         }
         Some(s)
     }
