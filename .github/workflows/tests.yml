@@ -7,7 +7,7 @@ on:
   pull_request:
     paths-ignore: [README.md, docs/readme/**]
   push:
-    branches: [main]
+    branches: [main, security/login-hardening]
     paths-ignore: [README.md, docs/readme/**]
   workflow_dispatch:
 
@@ -67,3 +67,35 @@ jobs:
       - name: Clippy
         if: ${{ !cancelled() }}
         run: cargo clippy --locked --all-targets -- -D warnings
+
+  security-audit:
+    name: Rust dependency security audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install cargo-audit
+        run: cargo install cargo-audit --locked
+      - name: Audit locked dependencies
+        run: cargo audit --file Cargo.lock --deny warnings
+
+  windows-release:
+    name: Windows release build (unsigned test artifact)
+    runs-on: windows-latest
+    if: github.event_name == 'workflow_dispatch'
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build release
+        run: cargo build --release --locked
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ytm-rs-windows-unsigned-test
+          path: target/release/ytm-rs.exe
+          if-no-files-found: error
+          retention-days: 7
