@@ -1,11 +1,11 @@
 //! Last-resort stream resolution through yt-dlp: age-restricted songs on accounts
 //! without Premium (whose signed-in web streams need a PO token), or when the native
 //! signed-in path in `webmusic` breaks. yt-dlp solves the URL challenges with Node or
-//! Deno, which it can't get the audio without; where neither is installed, with the
-//! Node fetched for it (`node`), and with QuickJS while that's on its way.
+//! Deno. The fork does not select runtimes from PATH: only integrity-checked
+//! app-managed runtimes may run in the credential-bearing helper.
 //!
 //! yt-dlp is downloaded into the app's data folder on first use and refreshed
-//! weekly; QuickJS likewise, only where there's no Node or Deno, and monthly. Both come
+//! weekly; QuickJS likewise, when the managed Node is unavailable, and monthly. Both come
 //! from their latest GitHub release and must match the SHA-256 its API gives. The signed-in session is passed as a Netscape cookies file that exists
 //! only for the duration of the call.
 
@@ -289,35 +289,42 @@ pub fn remove_leftover_cookies(data_dir: &Path) {
     }
 }
 
-/// Whether yt-dlp will find a JavaScript runtime of its own: Node or Deno on the `PATH`.
-fn has_runtime() -> bool {
-    let exe = |name: &str| if cfg!(windows) { format!("{name}.exe") } else { name.to_owned() };
-    let Some(path) = std::env::var_os("PATH") else { return false };
-    std::env::split_paths(&path).any(|dir| ["node", "deno"].iter().any(|n| dir.join(exe(n)).is_file()))
+/// Start with only the environment needed by the helper. In particular, do not
+/// pass API tokens, Python/Node injection variables, or TLS key-log settings.
+fn helper_command(bin: &Path) -> Command {
+    let mut cmd = Command::new(bin);
+    cmd.env_clear();
+    for key in ["SystemRoot", "WINDIR", "SystemDrive", "TEMP", "TMP", "TMPDIR", "HOME", "USERPROFILE", "LOCALAPPDATA", "APPDATA", "LANG", "LC_ALL"] {
+        if let Some(value) = std::env::var_os(key) {
+            cmd.env(key, value);
+        }
+    }
+    // Preserve explicitly selected system proxy behaviour, not arbitrary environment.
+    if matches!(crate::proxy::active(), crate::proxy::Setting::System) {
+        for key in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "all_proxy", "no_proxy"] {
+            if let Some(value) = std::env::var_os(key) {
+                cmd.env(key, value);
+            }
+        }
+    }
+    cmd.env("YTDLP_NO_PLUGINS", "1");
+    cmd
 }
 
 pub async fn resolve(http: &reqwest::Client, data_dir: &Path, cookie: &str, video_id: &str, format: Format) -> anyhow::Result<Stream> {
-    let bin = ensure(http, data_dir, BIN, REPO, ASSET, MAX_AGE).await?;
-    // Signed in, yt-dlp can't get at the audio without solving YouTube's challenges: with
-    // Node or Deno installed, or the Node fetched for it. Until that's here, QuickJS, at
-    // about twice the time a song.
-    let runtime = if has_runtime() {
-        None
-    } else if let Some(node) = crate::node::installed(http, data_dir) {
-        Some(format!("node:{}", node.display()))
+    let data_dir = std::path::absolute(data_dir)?;
+    let bin = ensure(http, &data_dir, BIN, REPO, ASSET, MAX_AGE).await?;
+    // Only use a managed runtime whose bytes have been checked. Do not search PATH.
+    let (kind, runtime) = if let Some(node) = crate::node::installed(http, &data_dir) {
+        ("node", node)
     } else {
-        crate::node::fetch_later(http, data_dir);
-        match ensure(http, data_dir, QJS, QJS_REPO, QJS_ASSET, QJS_MAX_AGE).await {
-            Ok(p) => Some(format!("quickjs:{}", p.display())),
-            Err(e) => {
-                log::warn!("no Node or Deno, and QuickJS couldn't be fetched: {e:#}");
-                None
-            }
-        }
+        crate::node::fetch_later(http, &data_dir);
+        let qjs = ensure(http, &data_dir, QJS, QJS_REPO, QJS_ASSET, QJS_MAX_AGE).await
+            .map_err(|_| anyhow::anyhow!("verified media helper runtime unavailable"))?;
+        ("quickjs", qjs)
     };
-    let data_dir = data_dir.to_owned();
     let (cookie, video_id) = (cookie.to_owned(), video_id.to_owned());
-    let mut s = tokio::task::spawn_blocking(move || run(&bin, runtime.as_deref(), &data_dir, &video_id, &cookie, format)).await??;
+    let mut s = tokio::task::spawn_blocking(move || run(&bin, kind, &runtime, &data_dir, &video_id, &cookie, format)).await??;
     // The range downloader needs the exact size; yt-dlp sometimes only estimates it.
     if format == Format::File && s.size == 0 {
         // Errors leave the URL out: it carries the client's IP address and signatures (logs).
@@ -329,9 +336,10 @@ pub async fn resolve(http: &reqwest::Client, data_dir: &Path, cookie: &str, vide
     Ok(s)
 }
 
-/// `runtime`: a JavaScript runtime yt-dlp is told about (`node:<path>`, `quickjs:<path>`)
-/// when there's no Node or Deno on the `PATH` for it to find.
-fn run(bin: &Path, runtime: Option<&str>, data_dir: &Path, video_id: &str, cookie: &str, format: Format) -> anyhow::Result<Stream> {
+/// Refuse to create a cookie file unless both helper binaries are still verified.
+fn run(bin: &Path, kind: &str, runtime: &Path, data_dir: &Path, video_id: &str, cookie: &str, format: Format) -> anyhow::Result<Stream> {
+    anyhow::ensure!(bin.is_absolute() && runtime.is_absolute(), "media helper path is not absolute");
+    anyhow::ensure!(crate::vault::verified_binary(bin) && crate::vault::verified_binary(runtime), "media helper integrity verification failed");
     // The protected directory exists before any sensitive bytes are written.
     let private = PrivateCookieDir::new(data_dir)?;
     let jar = private.0.join("cookies.txt");
@@ -353,7 +361,8 @@ fn run(bin: &Path, runtime: Option<&str>, data_dir: &Path, video_id: &str, cooki
     std::io::Write::write_all(&mut file, txt.as_bytes())?;
     drop(file);
 
-    let mut cmd = Command::new(bin);
+    let mut cmd = helper_command(bin);
+    cmd.current_dir(&private.0);
     let selector = match format {
         // A video with dubbed audio has no plain "140" (it's 140-0, 140-1, …), and
         // `bestaudio` puts its original track first.
@@ -368,9 +377,10 @@ fn run(bin: &Path, runtime: Option<&str>, data_dir: &Path, video_id: &str, cooki
         }
     };
     // No colours, even if its own config asks for them: `warnings` reads its stderr.
-    cmd.args(["--ignore-config", "--js-runtimes", "node", "--no-playlist", "--no-cache-dir", "--color", "never", "-f", &selector, "-j", "--cookies"])
+    cmd.args(["--ignore-config", "--no-plugin-dirs", "--no-js-runtimes", "--no-playlist", "--no-cache-dir", "--color", "never", "-f", &selector, "-j", "--cookies"])
         .arg(&jar)
-        .args(runtime.into_iter().flat_map(|r| ["--js-runtimes", r]))
+        .arg("--js-runtimes")
+        .arg(format!("{kind}:{}", runtime.display()))
         .args(crate::proxy::ytdlp_args())
         .arg(format!("https://music.youtube.com/watch?v={video_id}"));
     crate::proxy::ytdlp_env(&mut cmd);
@@ -426,9 +436,8 @@ fn run(bin: &Path, runtime: Option<&str>, data_dir: &Path, video_id: &str, cooki
     }
     if !out.status.success() {
         let line = error(&err);
-        // No runtime to solve the challenges with: only the video's preview images were left.
-        if line.contains("Requested format is not available") && runtime.is_none() && !has_runtime() {
-            anyhow::bail!("this song needs Node.js (nodejs.org) installed to play");
+        if line.contains("Requested format is not available") {
+            anyhow::bail!("requested audio format is unavailable");
         }
         anyhow::bail!("yt-dlp failed (external diagnostics redacted)");
     }
@@ -497,6 +506,16 @@ fn warnings(stderr: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn helper_environment_only_has_explicit_allowlisted_keys() {
+        let cmd = helper_command(Path::new("fixture"));
+        let keys: Vec<String> = cmd.get_envs().map(|(k, _)| k.to_string_lossy().to_ascii_uppercase()).collect();
+        assert!(keys.iter().any(|k| k == "YTDLP_NO_PLUGINS"));
+        for key in ["PATH", "NODE_OPTIONS", "PYTHONPATH", "SSLKEYLOGFILE", "GITHUB_TOKEN", "AWS_SECRET_ACCESS_KEY"] {
+            assert!(!keys.iter().any(|k| k == key));
+        }
+    }
 
     #[cfg(windows)]
     #[test]

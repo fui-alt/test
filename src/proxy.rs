@@ -209,7 +209,7 @@ fn build_for(n: u32) -> reqwest::Client {
         .read_timeout(Duration::from_secs(30))
         .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0 Safari/537.36")
         .build()
-        .unwrap_or_default()
+        .expect("could not initialize the protected HTTP client")
 }
 
 /// Whether the proxy can be asked for another exit: a SOCKS proxy without a sign-in

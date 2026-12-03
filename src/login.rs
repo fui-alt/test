@@ -87,6 +87,11 @@ pub fn spawn(site: Site, profile_dir: PathBuf, done: impl FnOnce(Outcome) + Send
             let res = std::env::current_exe().and_then(|exe| {
                 let mut cmd = std::process::Command::new(exe);
                 crate::proxy::pass_to(&mut cmd);
+                // Environment overrides must not turn the sign-in WebView into a
+                // debugging target or select an alternate browser executable/profile.
+                for key in ["WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", "WEBVIEW2_BROWSER_EXECUTABLE_FOLDER", "WEBVIEW2_USER_DATA_FOLDER", "WEBVIEW2_RELEASE_CHANNEL_PREFERENCE", "WEBVIEW2_CHANNEL_SEARCH_KIND", "WEBVIEW2_RELEASE_CHANNELS", "WEBVIEW2_PIPE_FOR_SCRIPT_DEBUGGER", "WEBVIEW2_WAIT_FOR_SCRIPT_DEBUGGER", "SSLKEYLOGFILE"] {
+                    cmd.env_remove(key);
+                }
                 webkit_env(&mut cmd);
                 cmd.arg(site.flag())
                     .arg(&profile_dir)
@@ -102,8 +107,8 @@ pub fn spawn(site: Site, profile_dir: PathBuf, done: impl FnOnce(Outcome) + Send
                     let line = text.lines().last().unwrap_or_default();
                     if let Some(c) = line.strip_prefix("cookie ") {
                         Outcome::Cookie(c.to_owned())
-                    } else if let Some(e) = line.strip_prefix("failed ") {
-                        Outcome::Failed(e.to_owned())
+                    } else if line.starts_with("failed ") {
+                        Outcome::Failed("sign-in window failed (diagnostics redacted)".to_owned())
                     } else if line == "cancelled" {
                         Outcome::Cancelled
                     } else {

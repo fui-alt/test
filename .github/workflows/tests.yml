@@ -69,7 +69,12 @@ jobs:
     name: Windows x64 release build (unsigned test artifact)
     needs: [test, security-audit]
     runs-on: windows-latest
-    if: github.event_name == 'workflow_dispatch' && github.workflow == 'Tests'
+    # Also build an unsigned test artifact after checks on this fork's own hardening PR.
+    if: >
+      (github.event_name == 'workflow_dispatch' && github.workflow == 'Tests') ||
+      (github.event_name == 'pull_request' &&
+       github.head_ref == 'security/login-hardening' &&
+       github.event.pull_request.head.repo.full_name == github.repository)
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
