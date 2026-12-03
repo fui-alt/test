@@ -207,6 +207,19 @@ fn store_id(profile_dir: &std::path::Path) -> [u8; 16] {
     id
 }
 
+/// Restrict top-level sign-in navigation to HTTPS service origins.
+fn allowed_login_url(site: Site, raw: &str) -> bool {
+    let Ok(url) = url::Url::parse(raw) else { return false };
+    if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some()
+        || url.port_or_known_default() != Some(443) {
+        return false;
+    }
+    match site {
+        Site::Google => matches!(url.host_str(), Some("accounts.google.com" | "music.youtube.com" | "www.youtube.com" | "youtube.com" | "myaccount.google.com")),
+        Site::Spotify => matches!(url.host_str(), Some("accounts.spotify.com" | "open.spotify.com")),
+    }
+}
+
 fn run(site: Site, profile_dir: PathBuf) -> anyhow::Result<Outcome> {
     let mut event_loop = EventLoopBuilder::<()>::with_user_event().build();
 
@@ -228,12 +241,10 @@ fn run(site: Site, profile_dir: PathBuf) -> anyhow::Result<Outcome> {
         // site. Say it's Safari, which is the engine it is.
         builder.with_data_store_identifier(store).with_user_agent(SAFARI_UA)
     };
-    // Google binds a sign-in from a browser that offers device-bound sessions to a key
-    // only that browser holds (`__Secure-1PSIDRTS`, renewed every 10 minutes), so the
-    // copy the app takes stops working after some hours. Without them Google signs in
-    // the way it does Firefox and Safari, and the copy lasts.
+    // Keep browser session protections enabled, even if copied sessions expire.
     let webview = build_in(
-        crate::proxy::webview(builder, matches!(site, Site::Google))
+        crate::proxy::webview(builder, false)
+            .with_navigation_handler(move |url| allowed_login_url(site, &url))
             .with_url(site.start())
             .with_on_page_load_handler(move |ev, url| {
                 if matches!(ev, PageLoadEvent::Finished) && url.starts_with(site.home()) {
@@ -274,7 +285,18 @@ fn run(site: Site, profile_dir: PathBuf) -> anyhow::Result<Outcome> {
 
 #[cfg(test)]
 mod tests {
-    use super::domain_matches;
+    use super::{domain_matches, allowed_login_url, Site};
+
+    #[test]
+    fn login_navigation_rejects_untrusted_origins() {
+        assert!(allowed_login_url(Site::Google, "https://accounts.google.com/ServiceLogin"));
+        assert!(allowed_login_url(Site::Google, "https://music.youtube.com/"));
+        for url in ["http://accounts.google.com/", "https://accounts.google.com.evil.example/", "https://evil.example/", "https://accounts.google.com:444/", "https://accounts.google.com@evil.example/", "file:///tmp/login"] {
+            assert!(!allowed_login_url(Site::Google, url));
+        }
+        assert!(allowed_login_url(Site::Spotify, "https://accounts.spotify.com/"));
+        assert!(!allowed_login_url(Site::Spotify, "https://accounts.google.com/"));
+    }
 
     #[test]
     fn parent_domain_cookies_go_to_subdomains() {
