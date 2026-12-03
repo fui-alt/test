@@ -341,14 +341,14 @@ async fn relay_one(client: &mut TcpStream) -> anyhow::Result<()> {
 /// custom proxy, or none at all, needs saying. (Chromium takes no password here: an
 /// authenticated proxy asks for it in the window.) WebKitGTK goes by the desktop's
 /// proxy settings, which outside GNOME and KDE are usually none: it's told whichever
-/// proxy is in effect. `unbound`: no device-bound sessions (see `login::run`).
+/// proxy is in effect. The legacy `unbound` argument is ignored; browser session protection stays enabled.
 pub fn webview(b: wry::WebViewBuilder<'_>, unbound: bool) -> wry::WebViewBuilder<'_> {
     #[cfg(windows)]
     {
         use wry::WebViewBuilderExtWindows;
         // wry's own defaults, which these arguments replace.
-        const DEFAULT: &str = "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection";
-        let features = if unbound { format!("{DEFAULT},DeviceBoundSessions,EnableBoundSessionCredentials") } else { DEFAULT.to_owned() };
+        const DEFAULT: &str = "--disable-features=msWebOOUI,msPdfOOUI";
+        let features = DEFAULT.to_owned();
         match (active(), active().resolve()) {
             (Setting::Off, _) => return b.with_additional_browser_args(format!("{features} --no-proxy-server")),
             (Setting::Custom(_), Some(p)) => {
@@ -356,11 +356,9 @@ pub fn webview(b: wry::WebViewBuilder<'_>, unbound: bool) -> wry::WebViewBuilder
                 let (host, port) = (p.host_str().unwrap_or_default(), p.port_or_known_default().unwrap_or(8080));
                 return b.with_additional_browser_args(format!("{features} --proxy-server={scheme}://{host}:{port}"));
             }
-            _ if unbound => return b.with_additional_browser_args(features),
-            _ => {}
+            _ => return b.with_additional_browser_args(features),
         }
     }
-    #[cfg(not(windows))]
     let _ = unbound;
     #[cfg(target_os = "linux")]
     if let Some(p) = webkit_proxy() {
