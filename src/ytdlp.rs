@@ -118,6 +118,112 @@ fn download_of(release: &Value, asset: &str) -> Option<(String, String)> {
     Some((a["browser_download_url"].as_str()?.to_owned(), crate::update::asset_sha256(a)?))
 }
 
+/// Create a directory with an explicit, protected ACL before any sensitive data is written.
+#[cfg(windows)]
+fn private_directory(path: &Path) -> anyhow::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::Win32::Foundation::{CloseHandle, HANDLE, HLOCAL, LocalFree};
+    use windows::Win32::Security::{GetTokenInformation, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER, TokenUser};
+    use windows::Win32::Security::Authorization::{ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW};
+    use windows::Win32::Storage::FileSystem::CreateDirectoryW;
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    use windows::core::{PCWSTR, PWSTR};
+
+    struct Token(HANDLE);
+    impl Drop for Token {
+        fn drop(&mut self) {
+            unsafe { let _ = CloseHandle(self.0); }
+        }
+    }
+    let mut token = HANDLE::default();
+    unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token)?; }
+    let token = Token(token);
+    let mut needed = 0;
+    unsafe { let _ = GetTokenInformation(token.0, TokenUser, None, 0, &mut needed); }
+    anyhow::ensure!(needed as usize >= std::mem::size_of::<TOKEN_USER>(), "cannot determine Windows user");
+    let mut storage = vec![0usize; (needed as usize).div_ceil(std::mem::size_of::<usize>())];
+    unsafe { GetTokenInformation(token.0, TokenUser, Some(storage.as_mut_ptr().cast()), needed, &mut needed)?; }
+    let mut sid = PWSTR::null();
+    unsafe { ConvertSidToStringSidW((*storage.as_ptr().cast::<TOKEN_USER>()).User.Sid, &mut sid)?; }
+    let user = unsafe { sid.to_string() };
+    unsafe { let _ = LocalFree(Some(HLOCAL(sid.0.cast()))); }
+    let user = user?;
+    // No inherited grants from the parent. Child files inherit only these two grants.
+    let sddl: Vec<u16> = format!("D:P(A;OICI;FA;;;{user})(A;OICI;FA;;;SY)").encode_utf16().chain(Some(0)).collect();
+    let mut descriptor = PSECURITY_DESCRIPTOR::default();
+    unsafe { ConvertStringSecurityDescriptorToSecurityDescriptorW(PCWSTR(sddl.as_ptr()), 1, &mut descriptor, None)?; }
+    let attrs = SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: descriptor.0,
+        bInheritHandle: false.into(),
+    };
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let result = unsafe { CreateDirectoryW(PCWSTR(wide.as_ptr()), Some(&attrs)) };
+    unsafe { let _ = LocalFree(Some(HLOCAL(descriptor.0))); }
+    result?;
+    // Reject filesystems that cannot expose an ACL, and confirm the installed DACL.
+    if let Err(e) = verify_private_directory(path, &user) {
+        let _ = std::fs::remove_dir(path);
+        return Err(e);
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn verify_private_directory(path: &Path, user: &str) -> anyhow::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::Win32::Foundation::{HLOCAL, LocalFree};
+    use windows::Win32::Security::{DACL_SECURITY_INFORMATION, GetFileSecurityW, PSECURITY_DESCRIPTOR};
+    use windows::Win32::Security::Authorization::ConvertSecurityDescriptorToStringSecurityDescriptorW;
+    use windows::core::{PCWSTR, PWSTR};
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut needed = 0;
+    unsafe { let _ = GetFileSecurityW(PCWSTR(wide.as_ptr()), DACL_SECURITY_INFORMATION.0, None, 0, &mut needed); }
+    anyhow::ensure!(needed > 0, "filesystem does not expose a directory ACL");
+    let mut storage = vec![0usize; (needed as usize).div_ceil(std::mem::size_of::<usize>())];
+    let descriptor = PSECURITY_DESCRIPTOR(storage.as_mut_ptr().cast());
+    unsafe { GetFileSecurityW(PCWSTR(wide.as_ptr()), DACL_SECURITY_INFORMATION.0, Some(descriptor), needed, &mut needed).ok()?; }
+    let mut text = PWSTR::null();
+    unsafe { ConvertSecurityDescriptorToStringSecurityDescriptorW(descriptor, 1, DACL_SECURITY_INFORMATION, &mut text, None)?; }
+    let acl = unsafe { text.to_string() };
+    unsafe { let _ = LocalFree(Some(HLOCAL(text.0.cast()))); }
+    let acl = acl?;
+    let (flags, aces) = acl.split_once('(').ok_or_else(|| anyhow::anyhow!("directory ACL missing"))?;
+    anyhow::ensure!(flags.starts_with("D:") && flags.contains('P'), "directory ACL is not protected");
+    let mut grants: Vec<&str> = aces.trim_end_matches(')').split(")(").collect();
+    grants.sort_unstable();
+    let user_grant = format!("A;OICI;FA;;;{user}");
+    let mut expected = ["A;OICI;FA;;;SY", user_grant.as_str()];
+    expected.sort_unstable();
+    anyhow::ensure!(grants == expected, "directory ACL does not match the private policy");
+    Ok(())
+}
+
+#[cfg(unix)]
+fn private_directory(path: &Path) -> anyhow::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    std::fs::DirBuilder::new().mode(0o700).create(path)?;
+    Ok(())
+}
+
+struct PrivateCookieDir(PathBuf);
+
+impl PrivateCookieDir {
+    fn new(data_dir: &Path) -> anyhow::Result<Self> {
+        let dir = std::path::absolute(data_dir)?.join(format!("cookie-private-{}", uuid::Uuid::new_v4()));
+        private_directory(&dir)?;
+        Ok(Self(dir))
+    }
+}
+
+impl Drop for PrivateCookieDir {
+    fn drop(&mut self) {
+        if std::fs::remove_dir_all(&self.0).is_err() {
+            log::warn!("temporary credential directory cleanup incomplete");
+        }
+    }
+}
+
 /// Cookie files a crash left behind, with the session in them: nothing's using them at launch.
 pub fn remove_leftover_cookies(data_dir: &Path) {
     let Ok(files) = std::fs::read_dir(data_dir) else { return };
@@ -125,7 +231,13 @@ pub fn remove_leftover_cookies(data_dir: &Path) {
         let name = f.file_name();
         let name = name.to_string_lossy();
         if name.starts_with("cookies-") && name.ends_with(".txt") {
-            let _ = std::fs::remove_file(f.path());
+            if std::fs::remove_file(f.path()).is_err() {
+                log::warn!("legacy temporary credential cleanup incomplete");
+            }
+        } else if name.strip_prefix("cookie-private-").is_some_and(|id| uuid::Uuid::parse_str(id).is_ok())
+            && std::fs::remove_dir_all(f.path()).is_err()
+        {
+            log::warn!("temporary credential directory cleanup incomplete");
         }
     }
 }
@@ -173,15 +285,9 @@ pub async fn resolve(http: &reqwest::Client, data_dir: &Path, cookie: &str, vide
 /// `runtime`: a JavaScript runtime yt-dlp is told about (`node:<path>`, `quickjs:<path>`)
 /// when there's no Node or Deno on the `PATH` for it to find.
 fn run(bin: &Path, runtime: Option<&str>, data_dir: &Path, video_id: &str, cookie: &str, format: Format) -> anyhow::Result<Stream> {
-    // Unique name per call; removed on every exit path by the guard below.
-    let nonce = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
-    let jar = data_dir.join(format!("cookies-{nonce}.txt"));
-    struct Remove<'a>(&'a Path);
-    impl Drop for Remove<'_> {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_file(self.0);
-        }
-    }
+    // The protected directory exists before any sensitive bytes are written.
+    let private = PrivateCookieDir::new(data_dir)?;
+    let jar = private.0.join("cookies.txt");
     let mut txt = String::from("# Netscape HTTP Cookie File\n");
     for kv in cookie.split(';') {
         if let Some((k, v)) = kv.trim().split_once('=') {
@@ -197,7 +303,6 @@ fn run(bin: &Path, runtime: Option<&str>, data_dir: &Path, video_id: &str, cooki
         options.mode(0o600);
     }
     let mut file = options.open(&jar)?;
-    let _guard = Remove(&jar);
     std::io::Write::write_all(&mut file, txt.as_bytes())?;
     drop(file);
 
@@ -345,6 +450,21 @@ fn warnings(stderr: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn private_cookie_directory_is_unique_and_cleaned_up() {
+        let root = std::env::temp_dir().join(format!("ytm-fork-private-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        let first = PrivateCookieDir::new(&root).unwrap();
+        let second = PrivateCookieDir::new(&root).unwrap();
+        assert_ne!(first.0, second.0);
+        let path = first.0.clone();
+        std::fs::write(path.join("fixture.txt"), b"synthetic test data").unwrap();
+        drop(first);
+        assert!(!path.exists());
+        drop(second);
+        std::fs::remove_dir(root).unwrap();
+    }
 
     #[test]
     fn its_warnings_are_picked_out_of_stderr() {
