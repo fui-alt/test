@@ -199,7 +199,7 @@ fn private_acl_entries(descriptor: windows::Win32::Security::PSECURITY_DESCRIPTO
     let mut control = Default::default();
     let mut revision = 0;
     unsafe { GetSecurityDescriptorControl(descriptor, &mut control, &mut revision)?; }
-    anyhow::ensure!(control & SE_DACL_PROTECTED == SE_DACL_PROTECTED, "directory ACL is not protected");
+    anyhow::ensure!(control & SE_DACL_PROTECTED.0 == SE_DACL_PROTECTED.0, "directory ACL is not protected");
     let mut present = BOOL::default();
     let mut defaulted = BOOL::default();
     let mut acl: *mut ACL = std::ptr::null_mut();
