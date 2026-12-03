@@ -79,13 +79,14 @@ async fn ensure(http: &reqwest::Client, data_dir: &Path, name: &str, repo: &str,
     let fresh = std::fs::metadata(&bin)
         .and_then(|m| m.modified())
         .is_ok_and(|t| SystemTime::now().duration_since(t).unwrap_or_default() < max_age);
-    if fresh {
+    if fresh && crate::vault::verified_binary(&bin) {
         return Ok(bin);
     }
     match fetch(http, &bin, repo, asset).await {
-        Err(e) if bin.is_file() => log::warn!("couldn't fetch a newer {name}, using the one here: {e:#}"),
+        Err(_) if crate::vault::verified_binary(&bin) => log::warn!("could not refresh {name}; retaining verified executable"),
         r => r?,
     }
+    anyhow::ensure!(crate::vault::verified_binary(&bin), "cached executable failed integrity verification");
     Ok(bin)
 }
 
@@ -107,6 +108,7 @@ async fn fetch(http: &reqwest::Client, bin: &Path, repo: &str, asset: &str) -> a
         std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))?;
     }
     std::fs::rename(&tmp, bin)?;
+    crate::vault::remember_binary(bin, &bytes)?;
     Ok(())
 }
 
@@ -276,7 +278,7 @@ fn run(bin: &Path, runtime: Option<&str>, data_dir: &Path, video_id: &str, cooki
         if line.contains("Requested format is not available") && runtime.is_none() && !has_runtime() {
             anyhow::bail!("this song needs Node.js (nodejs.org) installed to play");
         }
-        anyhow::bail!("{}", line.trim());
+        anyhow::bail!("yt-dlp failed (external diagnostics redacted)");
     }
     let v: Value = serde_json::from_slice(&out.stdout)?;
     // yt-dlp writes the cookies back, with any Google replaced while it ran.
