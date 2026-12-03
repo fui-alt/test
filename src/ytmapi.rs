@@ -598,6 +598,9 @@ impl std::fmt::Display for ApiError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         if self.status == 401 {
             f.write_str(crate::tr!("backend-signed-out"))
+        } else if self.status == 403 && self.msg.to_ascii_lowercase().contains("permission") {
+            // A fixed, non-sensitive classification, never the remote message.
+            f.write_str(&crate::tr!("backend-http-status-message", status = self.status.to_string(), message = "Permission denied"))
         } else {
             f.write_str(&crate::tr!("backend-http-status", status = self.status.to_string()))
         }
@@ -714,6 +717,9 @@ mod tests {
         let error = ApiError { status: 403, msg: "synthetic-secret-test".into() };
         assert!(!format!("{error}").contains("synthetic-secret-test"));
         assert!(!format!("{error:?}").contains("synthetic-secret-test"));
+        let permission = ApiError { status: 403, msg: "permission denied: synthetic-secret-test".into() };
+        assert!(!format!("{permission}").contains("synthetic-secret-test"));
+        assert!(!format!("{permission:?}").contains("synthetic-secret-test"));
     }
 
     #[test]
