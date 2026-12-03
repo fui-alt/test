@@ -458,7 +458,7 @@ impl Api {
             Some(a) => a.sign(req, ORIGIN)?,
             None => req.header("Cookie", CONSENT),
         };
-        let resp = req.json(&payload).send().await?;
+        let resp = req.json(&payload).send().await.map_err(reqwest::Error::without_url)?;
         if let Some(a) = account {
             self.keep(a, resp.headers().get_all("set-cookie").iter().filter_map(|c| c.to_str().ok()));
         }
@@ -504,7 +504,7 @@ impl Api {
             .header("X-YouTube-Client-Name", "1")
             .header("X-YouTube-Client-Version", VERSION)
             .timeout(Duration::from_secs(15));
-        let resp = account.sign(req, YOUTUBE)?.json(&body).send().await?;
+        let resp = account.sign(req, YOUTUBE)?.json(&body).send().await.map_err(reqwest::Error::without_url)?;
         self.keep(&account, resp.headers().get_all("set-cookie").iter().filter_map(|c| c.to_str().ok()));
         let status = resp.status();
         let text = resp.text().await?;
@@ -526,9 +526,9 @@ impl Api {
             .header("X-Origin", ORIGIN)
             .header("Referer", ORIGIN)
             .timeout(Duration::from_secs(15));
-        let resp = account.sign(req, ORIGIN)?.send().await?;
+        let resp = account.sign(req, ORIGIN)?.send().await.map_err(reqwest::Error::without_url)?;
         self.keep(&account, resp.headers().get_all("set-cookie").iter().filter_map(|c| c.to_str().ok()));
-        resp.error_for_status()?;
+        resp.error_for_status().map_err(reqwest::Error::without_url)?;
         Ok(())
     }
 
@@ -582,19 +582,24 @@ pub fn logged_out(v: &Value) -> bool {
         .any(|p| p["key"] == "logged_in" && p["value"] == "0")
 }
 
-#[derive(Debug)]
 pub struct ApiError {
     pub status: u16,
+    // Used only for internal error classification, never formatted into diagnostics.
     pub msg: String,
+}
+
+impl std::fmt::Debug for ApiError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ApiError").field("status", &self.status).finish()
+    }
 }
 
 impl std::fmt::Display for ApiError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match (self.status, self.msg.is_empty()) {
-            (401, _) => f.write_str(crate::tr!("backend-signed-out")),
-            // A string, so it isn't written as a number of the language (with separators).
-            (_, true) => f.write_str(&crate::tr!("backend-http-status", status = self.status.to_string())),
-            (_, false) => f.write_str(&crate::tr!("backend-http-status-message", status = self.status.to_string(), message = self.msg.as_str())),
+        if self.status == 401 {
+            f.write_str(crate::tr!("backend-signed-out"))
+        } else {
+            f.write_str(&crate::tr!("backend-http-status", status = self.status.to_string()))
         }
     }
 }
@@ -703,6 +708,13 @@ fn utc_offset_minutes() -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn api_errors_do_not_format_response_secrets() {
+        let error = ApiError { status: 403, msg: "synthetic-secret-test".into() };
+        assert!(!format!("{error}").contains("synthetic-secret-test"));
+        assert!(!format!("{error:?}").contains("synthetic-secret-test"));
+    }
 
     #[test]
     fn session_refusals() {
