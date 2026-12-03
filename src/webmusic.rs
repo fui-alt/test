@@ -28,13 +28,12 @@ async fn checked(resp: reqwest::Response) -> anyhow::Result<reqwest::Response> {
     if status.is_success() {
         return Ok(resp);
     }
-    let body = resp.text().await.unwrap_or_default();
-    Err(status_error(status, &body))
+    Err(status_error(status, ""))
 }
 
 fn status_error(status: reqwest::StatusCode, body: &str) -> anyhow::Error {
-    let said: String = body.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(300).collect();
-    anyhow::anyhow!("HTTP {status}{}", if said.is_empty() { String::new() } else { format!(": {said}") })
+    let _ = body;
+    anyhow::anyhow!("HTTP {status}")
 }
 
 /// Whether an upload failed because the account already has that file: YouTube's upload
@@ -95,6 +94,15 @@ const VAULT: &str = "google session";
 const FILE: &str = "account.json";
 /// Where versions up to 0.2.11 kept the session (rustypipe's cache).
 const LEGACY: &str = "rustypipe_cache.json";
+
+/// Only first-party HTTPS endpoints may receive the session headers.
+fn trusted_session_url(url: &Url) -> bool {
+    url.scheme() == "https"
+        && url.port_or_known_default() == Some(443)
+        && url.username().is_empty()
+        && url.password().is_none()
+        && matches!(url.host_str(), Some("music.youtube.com" | "www.youtube.com" | "youtube.com" | "upload.youtube.com"))
+}
 
 impl Session {
     pub fn new(cookie: String, session_index: u32, page_id: Option<String>) -> Self {
@@ -205,9 +213,15 @@ impl Session {
 
     /// Add the signed-in headers for a request to `origin`.
     pub fn sign(&self, req: reqwest::RequestBuilder, origin: &str) -> anyhow::Result<reqwest::RequestBuilder> {
+        let request = req.try_clone().ok_or_else(|| anyhow::anyhow!("cannot validate signed request"))?.build().map_err(reqwest::Error::without_url)?;
+        anyhow::ensure!(trusted_session_url(request.url()), "untrusted signed request destination");
+        let mut cookie = reqwest::header::HeaderValue::from_str(&self.cookie).map_err(|_| anyhow::anyhow!("invalid session header"))?;
+        cookie.set_sensitive(true);
+        let mut auth = reqwest::header::HeaderValue::from_str(&self.authorization(origin)?).map_err(|_| anyhow::anyhow!("invalid authorization header"))?;
+        auth.set_sensitive(true);
         let mut req = req
-            .header("Cookie", &self.cookie)
-            .header("Authorization", self.authorization(origin)?)
+            .header("Cookie", cookie)
+            .header("Authorization", auth)
             .header("X-Goog-AuthUser", self.session_index.to_string());
         if let Some(p) = &self.page_id {
             req = req.header("X-Goog-PageId", p);
@@ -511,6 +525,16 @@ fn is_opus(format: &Value) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn signed_destinations_are_restricted() {
+        for url in ["https://music.youtube.com/", "https://www.youtube.com/", "https://upload.youtube.com/"] {
+            assert!(trusted_session_url(&Url::parse(url).unwrap()));
+        }
+        for url in ["http://music.youtube.com/", "https://music.youtube.com.evil.example/", "https://music.youtube.com:444/", "https://user@music.youtube.com/", "https://example.org/"] {
+            assert!(!trusted_session_url(&Url::parse(url).unwrap()));
+        }
+    }
+
     #[test]
     fn a_conflict_reads_as_already_uploaded() {
         assert!(already_uploaded(&status_error(reqwest::StatusCode::CONFLICT, "")));
