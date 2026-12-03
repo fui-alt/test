@@ -9,14 +9,14 @@
 
 use std::path::Path;
 
-const SERVICE: &str = "ytm-rs";
+const SERVICE: &str = "ytm-rs-fork";
 
 /// The credential names for `name`, scoped to the data folder when it isn't the
 /// default one (`YTM_DATA_DIR` dev profiles, tests), so those never share or touch
 /// the real sign-ins.
 fn key(name: &str, data_dir: &Path) -> String {
-    let default = directories::ProjectDirs::from("", "", "ytm-rs").map(|d| d.data_dir().to_path_buf());
-    if default.as_deref() == Some(data_dir) {
+    let default = crate::default_data_dir();
+    if default == data_dir {
         name.to_owned()
     } else {
         format!("{name} ({})", data_dir.display())
@@ -255,6 +255,15 @@ pub fn delete(name: &str, data_dir: &Path) {
 
 #[cfg(all(test, windows))]
 mod tests {
+    #[test]
+    fn fork_credential_namespace_is_distinct() {
+        assert_eq!(super::SERVICE, "ytm-rs-fork");
+        assert_ne!(super::SERVICE, "ytm-rs");
+        let default = crate::default_data_dir();
+        assert_eq!(super::key("google", &default), "google");
+        assert_ne!(super::key("google", &default.join("another-profile")), "google");
+    }
+
     #[test]
     fn round_trip_across_chunks() {
         let key = &format!("ytm-rs vault test {}", std::process::id());
