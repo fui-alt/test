@@ -188,6 +188,15 @@ fn build_for(n: u32) -> reqwest::Client {
         _ => apply(reqwest::Client::builder()),
     };
     b.connect_timeout(Duration::from_secs(if active().resolve().is_some() { 15 } else { 5 }))
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.url().scheme() != "https" {
+                return attempt.stop();
+            }
+            if attempt.previous().len() >= 10 {
+                return attempt.error("too many redirects");
+            }
+            attempt.follow()
+        }))
         .pool_idle_timeout(Duration::from_secs(30))
         // A server that stops sending mid-response; streams have their own, tighter check.
         .read_timeout(Duration::from_secs(30))
