@@ -316,20 +316,22 @@ impl Session {
     /// Google no longer knows the session.
     pub async fn rotate(&self, http: &reqwest::Client) -> anyhow::Result<Vec<String>> {
         const ACCOUNTS: &str = "https://accounts.youtube.com";
+        let mut cookie = reqwest::header::HeaderValue::from_str(&self.cookie).map_err(|_| anyhow::anyhow!("invalid session header"))?;
+        cookie.set_sensitive(true);
         let resp = http
             .post(format!("{ACCOUNTS}/RotateCookies"))
             .header("User-Agent", UA)
             .header("Origin", ACCOUNTS)
             .header("Content-Type", "application/json")
-            .header("Cookie", &self.cookie)
+            .header("Cookie", cookie)
             .body(r#"[000,"-0000000000000000000"]"#)
             .timeout(std::time::Duration::from_secs(15))
             .send()
-            .await?;
+            .await.map_err(reqwest::Error::without_url)?;
         if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
             anyhow::bail!(Revoked);
         }
-        Ok(resp.error_for_status()?.headers().get_all("set-cookie").iter().filter_map(|c| c.to_str().ok().map(str::to_owned)).collect())
+        Ok(resp.error_for_status().map_err(reqwest::Error::without_url)?.headers().get_all("set-cookie").iter().filter_map(|c| c.to_str().ok().map(str::to_owned)).collect())
     }
 
     /// The `Set-Cookie` lines collected since the last call.

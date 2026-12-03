@@ -155,7 +155,7 @@ impl Api {
             return Ok(());
         }
         self.take_in_replaced();
-        let account = self.account().unwrap_or(account);
+        let Some(account) = self.account().filter(|current| current.same_login(&account)) else { return Ok(()) };
         let set = account.rotate(&crate::proxy::http()).await?;
         self.rotated_at.store(now, Relaxed);
         self.keep(&account, set.iter().map(String::as_str));
@@ -534,18 +534,20 @@ impl Api {
 
     /// Check a signed-in cookie with YouTube and read which account/channel it is for.
     pub async fn session_from_cookie(&self, cookie: &str) -> anyhow::Result<Session> {
+        let mut cookie_header = reqwest::header::HeaderValue::from_str(cookie).map_err(|_| anyhow::anyhow!("invalid session header"))?;
+        cookie_header.set_sensitive(true);
         let resp = crate::proxy::http()
             .get("https://www.youtube.com/results?search_query=")
             .header("User-Agent", webmusic::UA)
-            .header("Cookie", cookie)
+            .header("Cookie", cookie_header)
             .timeout(Duration::from_secs(15))
             .send()
-            .await?;
+            .await.map_err(reqwest::Error::without_url)?;
         // Checking the current session: keep what Google replaced while answering.
         if let Some(a) = self.account().filter(|a| a.cookie == cookie) {
             self.keep(&a, resp.headers().get_all("set-cookie").iter().filter_map(|c| c.to_str().ok()));
         }
-        let html = resp.error_for_status()?.text().await?;
+        let html = resp.error_for_status().map_err(reqwest::Error::without_url)?.text().await.map_err(reqwest::Error::without_url)?;
         anyhow::ensure!(html.contains("\"USER_SESSION_ID\":\""), NotSignedIn);
         // `datasyncId` is "<page>||<user>" for a brand channel and "<user>||" for the
         // account's own channel; requests for a brand channel name it in X-Goog-PageId.

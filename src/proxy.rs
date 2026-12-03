@@ -194,7 +194,7 @@ fn build_for(n: u32) -> reqwest::Client {
             }
             // Never forward account-scoped custom headers across origins.
             if let Some(first) = attempt.previous().first()
-                && matches!(first.host_str(), Some("accounts.google.com" | "music.youtube.com" | "www.youtube.com" | "youtube.com" | "upload.youtube.com"))
+                && matches!(first.host_str(), Some("accounts.google.com" | "accounts.youtube.com" | "music.youtube.com" | "www.youtube.com" | "youtube.com" | "upload.youtube.com"))
                 && first.origin() != attempt.url().origin()
             {
                 return attempt.stop();
