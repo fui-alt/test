@@ -253,6 +253,57 @@ pub fn delete(name: &str, data_dir: &Path) {
     }
 }
 
+// Keep the expected binary digest apart from the executable, in the profile's
+// credential store. Only record it after the upstream download was verified.
+pub fn remember_binary(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
+    use sha2::{Digest, Sha256};
+    let dir = path.parent().ok_or_else(|| anyhow::anyhow!("missing executable directory"))?;
+    let name = path.file_name().and_then(|n| n.to_str()).ok_or_else(|| anyhow::anyhow!("invalid executable name"))?;
+    let digest = Sha256::digest(bytes);
+    set(&format!("verified-binary:{name}"), dir, &digest)
+}
+
+pub fn verified_binary(path: &Path) -> bool {
+    let Some(dir) = path.parent() else { return false };
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else { return false };
+    let Some(expected) = get(&format!("verified-binary:{name}"), dir) else { return false };
+    binary_matches(path, &expected)
+}
+
+fn binary_matches(path: &Path, expected: &[u8]) -> bool {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    if expected.len() != 32 || !std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_file()) {
+        return false;
+    }
+    let Ok(mut file) = std::fs::File::open(path) else { return false };
+    let mut hasher = Sha256::new();
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        match file.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(n) => hasher.update(&buffer[..n]),
+            Err(_) => return false,
+        }
+    }
+    &hasher.finalize()[..] == expected
+}
+
+#[cfg(test)]
+#[test]
+fn binary_integrity_rejects_changed_or_missing_files() {
+    use sha2::{Digest, Sha256};
+    let path = std::env::temp_dir().join(format!("ytm-rs-fork-integrity-{}", uuid::Uuid::new_v4()));
+    let hash = Sha256::digest(b"fixture");
+    assert!(!binary_matches(&path, &hash));
+    std::fs::write(&path, b"fixture").unwrap();
+    assert!(binary_matches(&path, &hash));
+    assert!(!binary_matches(&path, b""));
+    std::fs::write(&path, b"modified").unwrap();
+    assert!(!binary_matches(&path, &hash));
+    std::fs::remove_file(path).unwrap();
+}
+
 #[cfg(all(test, windows))]
 mod tests {
     #[test]
