@@ -123,8 +123,8 @@ fn download_of(release: &Value, asset: &str) -> Option<(String, String)> {
 fn private_directory(path: &Path) -> anyhow::Result<()> {
     use std::os::windows::ffi::OsStrExt;
     use windows::Win32::Foundation::{CloseHandle, HANDLE, HLOCAL, LocalFree};
-    use windows::Win32::Security::{GetTokenInformation, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER, TokenUser};
-    use windows::Win32::Security::Authorization::{ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW};
+    use windows::Win32::Security::{GetTokenInformation, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER, TokenUser};
+    use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
     use windows::Win32::Storage::FileSystem::CreateDirectoryW;
     use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
     use windows::core::{PCWSTR, PWSTR};
@@ -149,33 +149,91 @@ fn private_directory(path: &Path) -> anyhow::Result<()> {
     unsafe { let _ = LocalFree(Some(HLOCAL(sid.0.cast()))); }
     let user = user?;
     // No inherited grants from the parent. Child files inherit only these two grants.
-    let sddl: Vec<u16> = format!("D:P(A;OICI;FA;;;{user})(A;OICI;FA;;;SY)").encode_utf16().chain(Some(0)).collect();
-    let mut descriptor = PSECURITY_DESCRIPTOR::default();
-    unsafe { ConvertStringSecurityDescriptorToSecurityDescriptorW(PCWSTR(sddl.as_ptr()), 1, &mut descriptor, None)?; }
+    let descriptor = PrivateAcl::from_sddl(&format!("D:P(A;OICI;FA;;;{user})(A;OICI;FA;;;SY)"))?;
     let attrs = SECURITY_ATTRIBUTES {
         nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
-        lpSecurityDescriptor: descriptor.0,
+        lpSecurityDescriptor: descriptor.0.0,
         bInheritHandle: false.into(),
     };
     let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
-    let result = unsafe { CreateDirectoryW(PCWSTR(wide.as_ptr()), Some(&attrs)) };
-    unsafe { let _ = LocalFree(Some(HLOCAL(descriptor.0))); }
-    result?;
+    unsafe { CreateDirectoryW(PCWSTR(wide.as_ptr()), Some(&attrs))?; }
     // Reject filesystems that cannot expose an ACL, and confirm the installed DACL.
-    if let Err(e) = verify_private_directory(path, &user) {
+    if let Err(e) = verify_private_directory(path, &descriptor) {
         let _ = std::fs::remove_dir(path);
         return Err(e);
     }
     Ok(())
 }
 
+/// Own a descriptor allocated by Windows' SDDL parser.
 #[cfg(windows)]
-fn verify_private_directory(path: &Path, user: &str) -> anyhow::Result<()> {
+struct PrivateAcl(windows::Win32::Security::PSECURITY_DESCRIPTOR);
+
+#[cfg(windows)]
+impl PrivateAcl {
+    fn from_sddl(sddl: &str) -> anyhow::Result<Self> {
+        use windows::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW;
+        use windows::Win32::Security::PSECURITY_DESCRIPTOR;
+        use windows::core::PCWSTR;
+        let wide: Vec<u16> = sddl.encode_utf16().chain(Some(0)).collect();
+        let mut descriptor = PSECURITY_DESCRIPTOR::default();
+        unsafe { ConvertStringSecurityDescriptorToSecurityDescriptorW(PCWSTR(wide.as_ptr()), 1, &mut descriptor, None)?; }
+        Ok(Self(descriptor))
+    }
+}
+
+#[cfg(windows)]
+impl Drop for PrivateAcl {
+    fn drop(&mut self) {
+        use windows::Win32::Foundation::{HLOCAL, LocalFree};
+        unsafe { let _ = LocalFree(Some(HLOCAL(self.0.0))); }
+    }
+}
+
+/// Compare the binary ACEs, not the SDDL spelling: Windows may reorder entries,
+/// abbreviate SIDs or represent the same access mask differently.
+#[cfg(windows)]
+fn private_acl_entries(descriptor: windows::Win32::Security::PSECURITY_DESCRIPTOR) -> anyhow::Result<Vec<Vec<u8>>> {
+    use windows::Win32::Security::{ACE_HEADER, ACL, GetAce, GetSecurityDescriptorControl, GetSecurityDescriptorDacl, SE_DACL_PROTECTED};
+    use windows::core::BOOL;
+    let mut control = Default::default();
+    let mut revision = 0;
+    unsafe { GetSecurityDescriptorControl(descriptor, &mut control, &mut revision)?; }
+    anyhow::ensure!(control & SE_DACL_PROTECTED == SE_DACL_PROTECTED, "directory ACL is not protected");
+    let mut present = BOOL::default();
+    let mut defaulted = BOOL::default();
+    let mut acl: *mut ACL = std::ptr::null_mut();
+    unsafe { GetSecurityDescriptorDacl(descriptor, &mut present, &mut acl, &mut defaulted)?; }
+    anyhow::ensure!(present.as_bool() && !acl.is_null(), "directory ACL missing or null");
+    // Both descriptors are obtained from Windows, and GetAce supplies the address
+    // of each entry inside the ACL. Check the entry's bounds before copying it.
+    let acl_ref = unsafe { &*acl };
+    anyhow::ensure!(acl_ref.AceCount == 2, "directory ACL must contain exactly two grants");
+    let base = acl as usize;
+    let end = base.checked_add(acl_ref.AclSize as usize).ok_or_else(|| anyhow::anyhow!("invalid ACL size"))?;
+    let mut entries = Vec::with_capacity(2);
+    for index in 0..u32::from(acl_ref.AceCount) {
+        let mut entry = std::ptr::null_mut();
+        unsafe { GetAce(acl, index, &mut entry)?; }
+        let address = entry as usize;
+        anyhow::ensure!(address >= base + std::mem::size_of::<ACL>()
+            && address.checked_add(std::mem::size_of::<ACE_HEADER>()).is_some_and(|n| n <= end),
+            "invalid ACL entry");
+        let header = unsafe { &*entry.cast::<ACE_HEADER>() };
+        let size = usize::from(header.AceSize);
+        anyhow::ensure!(size >= std::mem::size_of::<ACE_HEADER>()
+            && address.checked_add(size).is_some_and(|n| n <= end), "invalid ACL entry size");
+        entries.push(unsafe { std::slice::from_raw_parts(entry.cast::<u8>(), size) }.to_vec());
+    }
+    entries.sort_unstable();
+    Ok(entries)
+}
+
+#[cfg(windows)]
+fn verify_private_directory(path: &Path, expected: &PrivateAcl) -> anyhow::Result<()> {
     use std::os::windows::ffi::OsStrExt;
-    use windows::Win32::Foundation::{HLOCAL, LocalFree};
     use windows::Win32::Security::{DACL_SECURITY_INFORMATION, GetFileSecurityW, PSECURITY_DESCRIPTOR};
-    use windows::Win32::Security::Authorization::ConvertSecurityDescriptorToStringSecurityDescriptorW;
-    use windows::core::{PCWSTR, PWSTR};
+    use windows::core::PCWSTR;
     let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
     let mut needed = 0;
     unsafe { let _ = GetFileSecurityW(PCWSTR(wide.as_ptr()), DACL_SECURITY_INFORMATION.0, None, 0, &mut needed); }
@@ -183,19 +241,8 @@ fn verify_private_directory(path: &Path, user: &str) -> anyhow::Result<()> {
     let mut storage = vec![0usize; (needed as usize).div_ceil(std::mem::size_of::<usize>())];
     let descriptor = PSECURITY_DESCRIPTOR(storage.as_mut_ptr().cast());
     unsafe { GetFileSecurityW(PCWSTR(wide.as_ptr()), DACL_SECURITY_INFORMATION.0, Some(descriptor), needed, &mut needed).ok()?; }
-    let mut text = PWSTR::null();
-    unsafe { ConvertSecurityDescriptorToStringSecurityDescriptorW(descriptor, 1, DACL_SECURITY_INFORMATION, &mut text, None)?; }
-    let acl = unsafe { text.to_string() };
-    unsafe { let _ = LocalFree(Some(HLOCAL(text.0.cast()))); }
-    let acl = acl?;
-    let (flags, aces) = acl.split_once('(').ok_or_else(|| anyhow::anyhow!("directory ACL missing"))?;
-    anyhow::ensure!(flags.starts_with("D:") && flags.contains('P'), "directory ACL is not protected");
-    let mut grants: Vec<&str> = aces.trim_end_matches(')').split(")(").collect();
-    grants.sort_unstable();
-    let user_grant = format!("A;OICI;FA;;;{user}");
-    let mut expected = ["A;OICI;FA;;;SY", user_grant.as_str()];
-    expected.sort_unstable();
-    anyhow::ensure!(grants == expected, "directory ACL does not match the private policy");
+    anyhow::ensure!(private_acl_entries(descriptor)? == private_acl_entries(expected.0)?,
+        "directory ACL does not match the private policy");
     Ok(())
 }
 
@@ -450,6 +497,23 @@ fn warnings(stderr: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn private_acl_comparison_uses_binary_entries() {
+        let expected = PrivateAcl::from_sddl("D:P(A;OICI;FA;;;S-1-5-18)(A;OICI;FA;;;S-1-5-19)").unwrap();
+        let same = PrivateAcl::from_sddl("D:P(A;CIOI;0x1f01ff;;;LS)(A;CIOI;FA;;;SY)").unwrap();
+        let wanted = private_acl_entries(expected.0).unwrap();
+        assert_eq!(private_acl_entries(same.0).unwrap(), wanted);
+        let other = PrivateAcl::from_sddl("D:P(A;OICI;FA;;;WD)(A;OICI;FA;;;SY)").unwrap();
+        assert_ne!(private_acl_entries(other.0).unwrap(), wanted);
+        let less = PrivateAcl::from_sddl("D:P(A;OICI;FR;;;LS)(A;OICI;FA;;;SY)").unwrap();
+        assert_ne!(private_acl_entries(less.0).unwrap(), wanted);
+        let extra = PrivateAcl::from_sddl("D:P(A;OICI;FA;;;LS)(A;OICI;FA;;;SY)(A;OICI;FR;;;WD)").unwrap();
+        assert!(private_acl_entries(extra.0).is_err());
+        let unprotected = PrivateAcl::from_sddl("D:(A;OICI;FA;;;LS)(A;OICI;FA;;;SY)").unwrap();
+        assert!(private_acl_entries(unprotected.0).is_err());
+    }
 
     #[test]
     fn private_cookie_directory_is_unique_and_cleaned_up() {
