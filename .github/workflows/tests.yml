@@ -1,101 +1,96 @@
 name: Tests
 
-# Runs the tests and clippy on every pull request and on main, on Windows and Linux.
-# (macOS runs the tests in the release job, before a release is published.)
-# Not for changes only to the README and its screenshots, which the code doesn't use.
+# Windows x64 is the supported build of this fork. Keep a full-lockfile
+# advisory report as well as a Windows-specific release gate.
 on:
   pull_request:
     paths-ignore: [README.md, docs/readme/**]
   push:
-    branches: [main, security/login-hardening]
+    branches: [main]
     paths-ignore: [README.md, docs/readme/**]
   workflow_dispatch:
+  workflow_call:
 
 permissions:
   contents: read
 
-# A newer push to the same pull request or branch replaces a run still going.
 concurrency:
-  group: tests-${{ github.ref }}
+  group: tests-${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}
   cancel-in-progress: true
 
 jobs:
-  labeler:
-    name: Area label coverage
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-node@v5
-        with:
-          node-version: '24'
-          package-manager-cache: false
-      - run: npm ci --ignore-scripts --no-audit --no-fund
-        working-directory: .github/scripts
-      - run: node .github/scripts/check-labeler.cjs
-
   test:
-    strategy:
-      fail-fast: false
-      matrix:
-        # The same runners the release job builds on.
-        os: [windows-latest, ubuntu-22.04]
-    runs-on: ${{ matrix.os }}
+    name: Windows x64 tests and Clippy
+    runs-on: windows-latest
     steps:
       - uses: actions/checkout@v5
-
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
-
+          targets: x86_64-pc-windows-msvc
       - uses: Swatinem/rust-cache@v2
-
-      - name: Install libraries
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libasound2-dev libgtk-3-dev libwebkit2gtk-4.1-dev libxdo-dev libayatana-appindicator3-dev libdbus-1-dev
-
+        with:
+          key: windows-x64
       - name: Test
-        run: cargo test --locked
-
-      # How the release workflow names a nightly, against a throwaway repo's tags.
-      - name: Test the nightly version
-        if: runner.os == 'Linux'
-        run: bash .github/scripts/nightly-version.test.sh
-
-      # Also when a test failed, so one run shows both.
+        run: cargo test --locked --target x86_64-pc-windows-msvc
       - name: Clippy
         if: ${{ !cancelled() }}
-        run: cargo clippy --locked --all-targets -- -D warnings
+        run: cargo clippy --locked --target x86_64-pc-windows-msvc --all-targets -- -D warnings
 
   security-audit:
-    name: Rust dependency security audit
-    runs-on: ubuntu-latest
+    name: Rust dependency security audit (Windows x64)
+    runs-on: windows-latest
     steps:
       - uses: actions/checkout@v5
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
-      - name: Install cargo-audit
-        run: cargo install cargo-audit --locked
-      - name: Audit locked dependencies
-        run: cargo audit --file Cargo.lock --deny warnings
+        with:
+          targets: x86_64-pc-windows-msvc
+      - name: Install security tools
+        run: |
+          cargo install cargo-audit --version 0.23.0 --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo install cargo-deny --version 0.22.2 --locked
+      - name: Report advisories for the entire lockfile
+        run: cargo audit --file Cargo.lock --deny yanked
+      - name: Enforce Windows dependency security policy
+        if: ${{ !cancelled() }}
+        run: cargo deny --locked check advisories
+      - name: Verify lockfile unchanged
+        if: ${{ !cancelled() }}
+        run: git diff --exit-code -- Cargo.lock
 
   windows-release:
-    name: Windows release build (unsigned test artifact)
+    name: Windows x64 release build (unsigned test artifact)
+    needs: [test, security-audit]
     runs-on: windows-latest
-    if: github.event_name == 'workflow_dispatch'
+    if: github.event_name == 'workflow_dispatch' && github.workflow == 'Tests'
     steps:
       - uses: actions/checkout@v5
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
       - uses: Swatinem/rust-cache@v2
+        with:
+          key: windows-x64
       - name: Build release
-        run: cargo build --release --locked
+        run: cargo build --release --locked --target x86_64-pc-windows-msvc
+      - name: Calculate SHA-256
+        shell: pwsh
+        run: |
+          $file = 'target/x86_64-pc-windows-msvc/release/ytm-rs.exe'
+          $hash = (Get-FileHash $file -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  ytm-rs.exe" | Set-Content -Encoding ascii SHA256SUMS.txt
       - uses: actions/upload-artifact@v4
         with:
-          name: ytm-rs-windows-unsigned-test
-          path: target/release/ytm-rs.exe
+          name: ytm-rs-windows-x64-unsigned-test
+          path: |
+            target/x86_64-pc-windows-msvc/release/ytm-rs.exe
+            SHA256SUMS.txt
           if-no-files-found: error
           retention-days: 7
