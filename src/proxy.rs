@@ -192,6 +192,13 @@ fn build_for(n: u32) -> reqwest::Client {
             if attempt.url().scheme() != "https" {
                 return attempt.stop();
             }
+            // Never forward account-scoped custom headers across origins.
+            if let Some(first) = attempt.previous().first()
+                && matches!(first.host_str(), Some("accounts.google.com" | "music.youtube.com" | "www.youtube.com" | "youtube.com" | "upload.youtube.com"))
+                && first.origin() != attempt.url().origin()
+            {
+                return attempt.stop();
+            }
             if attempt.previous().len() >= 10 {
                 return attempt.error("too many redirects");
             }
