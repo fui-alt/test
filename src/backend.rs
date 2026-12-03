@@ -1221,8 +1221,11 @@ impl Backend {
             }
         }
         log::warn!("signed-in session no longer valid");
-        self.forget_session().await;
+        let cleanup_ok = self.forget_session().await;
         let _ = self.tx.send(Resp::LoggedIn(false));
+        if !cleanup_ok {
+            let _ = self.tx.send(Resp::Error("Signed out locally; credential cleanup incomplete".into()));
+        }
         let _ = self.tx.send(Resp::Error(crate::tr!("backend-session-expired").to_owned()));
         self.wake();
     }
@@ -1241,11 +1244,12 @@ impl Backend {
         Ok(epoch)
     }
 
-    async fn forget_session(&self) {
-        self.api.sign_out();
+    async fn forget_session(&self) -> bool {
+        let removed = self.api.sign_out().is_ok();
         *self.premium.lock().await = Err(None);
         let profile = self.login_profile();
-        let _ = tokio::task::spawn_blocking(move || crate::login::forget(&profile)).await;
+        let profile_removed = tokio::task::spawn_blocking(move || crate::login::forget(&profile)).await.unwrap_or(false);
+        removed && profile_removed
     }
 
     pub fn api(&self) -> Arc<ytmapi::Api> {
@@ -1862,7 +1866,9 @@ impl Backend {
                     Resp::LoggedIn(true)
                 }
                 Req::Logout => {
-                    self.forget_session().await;
+                    if !self.forget_session().await {
+                        let _ = self.tx.send(Resp::Error("Signed out locally; credential cleanup incomplete".into()));
+                    }
                     Resp::LoggedIn(false)
                 }
                 Req::Reachable => Resp::Reachable(ytmapi::reachable(&self.http()).await),
@@ -2155,12 +2161,15 @@ impl Backend {
             log::warn!("cookie sign-in rejected");
             anyhow::anyhow!("YouTube sign-in could not be verified")
         })?;
-        self.api.sign_in(session);
         // The sign-in window's copy of the session would go stale as the app takes new
         // cookies, and opening it again would show Google the old ones, which it treats
         // as stolen and signs the session out. Keep only the app's copy.
         let profile = self.login_profile();
-        let _ = tokio::task::spawn_blocking(move || crate::login::forget(&profile)).await;
+        anyhow::ensure!(tokio::task::spawn_blocking(move || crate::login::forget(&profile)).await.unwrap_or(false), "Could not clear sign-in browser profile");
+        if !self.api.sign_in(session) {
+            let _ = self.tx.send(Resp::LoggedIn(false));
+            anyhow::bail!("Could not securely save the sign-in session");
+        }
         Ok(())
     }
 

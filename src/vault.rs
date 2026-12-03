@@ -247,9 +247,16 @@ pub fn set(name: &str, data_dir: &Path, secret: &[u8]) -> anyhow::Result<()> {
     backend::set(&key(name, data_dir), data_dir, secret)
 }
 
+pub fn delete_checked(name: &str, data_dir: &Path) -> anyhow::Result<()> {
+    let key = key(name, data_dir);
+    backend::delete(&key, data_dir)?;
+    anyhow::ensure!(backend::get(&key, data_dir)?.is_none(), "credential was not removed");
+    Ok(())
+}
+
 pub fn delete(name: &str, data_dir: &Path) {
-    if let Err(e) = backend::delete(&key(name, data_dir), data_dir) {
-        log::warn!("couldn't delete {name} from the credential store: {e:#}");
+    if delete_checked(name, data_dir).is_err() {
+        log::warn!("couldn't delete {name} from the credential store");
     }
 }
 

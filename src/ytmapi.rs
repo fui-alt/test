@@ -123,20 +123,19 @@ impl Api {
     /// save, so an older copy can't be saved over it. False when it couldn't be saved.
     pub fn sign_in(&self, s: Session) -> bool {
         let mut slot = self.account.write().unwrap();
-        let saved = self.file.parent().is_some_and(|dir| s.save(dir));
-        *slot = Some(Arc::new(s));
+        let saved = self.file.parent().is_some_and(|dir| s.save_for_login(dir));
+        *slot = saved.then(|| Arc::new(s));
         self.epoch.fetch_add(1, Relaxed);
         saved
     }
 
     /// Sign out: forget the session, saved copy included, under its lock.
-    pub fn sign_out(&self) {
+    pub fn sign_out(&self) -> anyhow::Result<()> {
         let mut slot = self.account.write().unwrap();
-        if let Some(dir) = self.file.parent() {
-            Session::remove(dir);
-        }
         *slot = None;
         self.epoch.fetch_add(1, Relaxed);
+        let dir = self.file.parent().ok_or_else(|| anyhow::anyhow!("missing session directory"))?;
+        Session::remove(dir)
     }
 
     /// Whether a signed-in request came back signed out since the last call: Google
@@ -413,7 +412,8 @@ impl Api {
             let c = self.account().filter(|c| c.same_login(a))?;
             Some(if c.channel() == a.channel() { c } else { Arc::new(c.on_channel(a.channel().map(str::to_owned))) })
         });
-        let account = current.as_deref().or(account);
+        anyhow::ensure!(account.is_none() || current.is_some(), "session changed before request");
+        let account = current.as_deref();
         // Signed in, the account's own visitor ID, as the site sends.
         if let Some(v) = account.and_then(|a| a.visitor_data.clone()) {
             web.visitor_data = v;
