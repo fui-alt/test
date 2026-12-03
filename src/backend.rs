@@ -2151,10 +2151,9 @@ impl Backend {
     async fn set_cookie(&self, cookie: &str) -> anyhow::Result<()> {
         let cookie = cookie.trim();
         anyhow::ensure!(!cookie.is_empty(), "no youtube.com cookies found");
-        let session = self.api.session_from_cookie(cookie).await.inspect_err(|e| {
-            // Names only, never values: enough to see whether SAPISID etc. arrived.
-            let names: Vec<&str> = cookie.split(';').filter_map(|kv| kv.trim().split('=').next()).take(40).collect();
-            log::warn!("cookie sign-in rejected: {e:#}; cookie names: {names:?}");
+        let session = self.api.session_from_cookie(cookie).await.map_err(|_| {
+            log::warn!("cookie sign-in rejected");
+            anyhow::anyhow!("YouTube sign-in could not be verified")
         })?;
         self.api.sign_in(session);
         // The sign-in window's copy of the session would go stale as the app takes new
