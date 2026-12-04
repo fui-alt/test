@@ -18,6 +18,8 @@ const MAX_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_LISTS: usize = 1000;
 const MAX_TRACKS: usize = 20000;
 const MAX_TITLE_CHARS: usize = 256;
+const SONG_PAGE_SIZE: usize = 50;
+const LIST_PAGE_SIZE: usize = 24;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct Song {
@@ -49,7 +51,7 @@ impl Song {
     }
 
     fn matches(&self, query: &str) -> bool {
-        self.title.to_lowercase().contains(query) || self.artists.iter().any(|name| name.to_lowercase().contains(query))
+        query.is_empty() || self.title.to_lowercase().contains(query) || self.artists.iter().any(|name| name.to_lowercase().contains(query))
     }
 
     fn from_track(track: &Track) -> anyhow::Result<Self> {
@@ -340,6 +342,49 @@ fn begin_import(app: &mut App) {
     }
 }
 
+#[derive(Clone, Default)]
+struct PageCursor {
+    query: String,
+    page: usize,
+}
+
+fn page_bounds(total: usize, requested: usize, size: usize) -> (usize, usize, std::ops::Range<usize>) {
+    let pages = total.div_ceil(size).max(1);
+    let page = requested.min(pages - 1);
+    let start = page * size;
+    (page, pages, start..(start + size).min(total))
+}
+
+/// UI-only paging. A changed filter starts at page one; deletion cannot leave
+/// the user on an out-of-bounds page. Underlying row indices remain unchanged.
+fn page_controls(ui: &mut egui::Ui, query: &str, total: usize, size: usize, salt: &str) -> std::ops::Range<usize> {
+    let id = ui.id().with(salt);
+    let mut cursor = ui.data(|d| d.get_temp::<PageCursor>(id)).unwrap_or_default();
+    if cursor.query != query {
+        cursor.query = query.to_owned();
+        cursor.page = 0;
+    }
+    let (page, pages, _) = page_bounds(total, cursor.page, size);
+    cursor.page = page;
+    if pages > 1 {
+        ui.horizontal_wrapped(|ui| {
+            if ui.add_enabled(cursor.page > 0, egui::Button::new("Previous")).clicked() {
+                cursor.page = cursor.page.saturating_sub(1);
+            }
+            if ui.add_enabled(cursor.page + 1 < pages, egui::Button::new("Next")).clicked() {
+                cursor.page += 1;
+            }
+            let (_, _, range) = page_bounds(total, cursor.page, size);
+            ui.label(format!("{}–{} of {} · page {}/{}", range.start + 1, range.end, total, cursor.page + 1, pages));
+        });
+    } else {
+        ui.label(format!("{total} results"));
+    }
+    let (_, _, range) = page_bounds(total, cursor.page, size);
+    ui.data_mut(|d| d.insert_temp(id, cursor));
+    range
+}
+
 #[derive(Clone, Copy)]
 enum RowMode {
     Individual,
@@ -357,7 +402,8 @@ fn song_rows(ui: &mut egui::Ui, songs: &[Song], query: &str, hide_explicit: bool
     if ui.button("Play all matching songs").clicked() {
         actions.push(Action::PlayFound(shown.iter().map(|(_, song)| song.to_track()).collect(), 0));
     }
-    for (position, (index, song)) in shown.iter().take(100).enumerate() {
+    let range = page_controls(ui, query, shown.len(), SONG_PAGE_SIZE, "local-song-pages");
+    for (position, (index, song)) in shown.iter().enumerate().skip(range.start).take(range.len()) {
         ui.push_id(index, |ui| {
             ui.horizontal_wrapped(|ui| {
                 if ui.button("Play").clicked() {
@@ -386,9 +432,6 @@ fn song_rows(ui: &mut egui::Ui, songs: &[Song], query: &str, hide_explicit: bool
                 }
             });
         });
-    }
-    if shown.len() > 100 {
-        ui.label(format!("{} more matching songs; use search to narrow the list", shown.len() - 100));
     }
 }
 
@@ -589,15 +632,20 @@ fn batch_panel(app: &mut App, ui: &mut egui::Ui) {
     if !batch_current(app) {
         return;
     }
-    let Some(source) = &app.library else {
+    // Keep cancellation/progress available even when a refresh of the source
+    // library is in progress or fails. Do not rebuild the source choices mid-run.
+    let choices = if app.local_batch.running() {
+        Vec::new()
+    } else if let Some(source) = &app.library {
+        if source.playlists_failed {
+            ui.label("Refresh your YouTube Music library before importing.");
+            return;
+        }
+        batch_choices(&source.playlists)
+    } else {
         ui.label("Load your YouTube Music library to import selected lists.");
         return;
     };
-    if source.playlists_failed {
-        ui.label("Refresh your YouTube Music library before importing.");
-        return;
-    }
-    let choices = batch_choices(&source.playlists);
     let mut start = false;
     let mut cancel = false;
     ui.collapsing("Import selected YouTube Music lists", |ui| {
@@ -669,7 +717,8 @@ pub(super) fn panel(app: &mut App, ui: &mut egui::Ui) {
     let mut change = None;
     let mut import = false;
     let mut cancel = false;
-    ui.collapsing(format!("Local Library ({} lists, {} individual songs)", library.playlists.len(), library.songs.len()), |ui| {
+    egui::CollapsingHeader::new(format!("Local Library ({} lists, {} individual songs)", library.playlists.len(), library.songs.len()))
+        .id_salt("local-library-panel").default_open(true).show(ui, |ui| {
         ui.label("On this device only. Imported music lists stay after sign-out.");
         ui.horizontal(|ui| {
             ui.add_enabled(app.local_import_pending.is_none(), egui::TextEdit::singleline(&mut app.local_import_url).hint_text("YouTube Music song or playlist URL").char_limit(4096));
@@ -690,19 +739,26 @@ pub(super) fn panel(app: &mut App, ui: &mut egui::Ui) {
         ui.add(egui::TextEdit::singleline(&mut app.local_library_search).hint_text("Search local music").char_limit(256));
         let query = app.local_library_search.trim().to_lowercase();
         ui.push_id("individual-songs", |ui| {
-            ui.collapsing(format!("Local Songs ({})", library.songs.len()), |ui| {
+            egui::CollapsingHeader::new(format!("Local Songs ({})", library.songs.len()))
+                .id_salt("local-individual-songs").show(ui, |ui| {
                 song_rows(ui, &library.songs, &query, app.hide_explicit, RowMode::Individual, &mut app.actions, &mut change);
             });
         });
         if library.playlists.is_empty() {
             ui.label("Open a playlist, Liked Songs or Saved Songs and choose Import to Local Library.");
         }
-        for (index, list) in library.playlists.iter().enumerate() {
-            if !list.title.to_lowercase().contains(&query) && !list.songs.iter().any(|s| s.matches(&query)) {
-                continue;
-            }
+        let matching: Vec<_> = library.playlists.iter().enumerate().filter(|(_, list)| {
+            query.is_empty() || list.title.to_lowercase().contains(&query)
+                || list.songs.iter().any(|s| (!app.hide_explicit || !s.explicit) && s.matches(&query))
+        }).collect();
+        if !library.playlists.is_empty() && matching.is_empty() {
+            ui.label("No matching playlists");
+        }
+        let range = page_controls(ui, &query, matching.len(), LIST_PAGE_SIZE, "local-list-pages");
+        for &(index, list) in &matching[range] {
             ui.push_id(index, |ui| {
-                ui.collapsing(format!("{} ({} songs)", list.title, list.songs.len()), |ui| {
+                egui::CollapsingHeader::new(format!("{} ({} songs)", list.title, list.songs.len()))
+                    .id_salt("local-list-header").show(ui, |ui| {
                     let query = if list.title.to_lowercase().contains(&query) { "" } else { &query };
                     edit_panel(ui, library, index, &mut app.local_editor, app.hide_explicit, &mut change);
                     let mode = if app.local_editor.active == Some(index) { RowMode::Playlist(index) } else { RowMode::ReadOnly };
@@ -799,6 +855,16 @@ mod tests {
         assert!(Library::load(&dir.0).is_err());
         std::fs::write(dir.0.join(FILE), br#"{"version":2,"playlists":[]}"#).unwrap();
         assert!(Library::load(&dir.0).is_err());
+    }
+
+    #[test]
+    fn page_bounds_cover_all_rows_and_clamp_after_deletion() {
+        assert_eq!(page_bounds(0, 99, 50), (0, 1, 0..0));
+        assert_eq!(page_bounds(50, 1, 50), (0, 1, 0..50));
+        assert_eq!(page_bounds(121, 1, 50), (1, 3, 50..100));
+        assert_eq!(page_bounds(121, 99, 50), (2, 3, 100..121));
+        let indices: Vec<_> = (0..3).flat_map(|page| page_bounds(121, page, 50).2).collect();
+        assert_eq!(indices, (0..121).collect::<Vec<_>>());
     }
 
     #[test]
