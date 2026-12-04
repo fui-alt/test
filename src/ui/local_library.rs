@@ -1,4 +1,4 @@
-//! Explicit, read-only copies of music lists. Never stores sessions, account identifiers,
+//! Explicit local music lists; source imports are read-only. Never stores sessions, account identifiers,
 //! stream URLs, artwork URLs, or playlist edit tokens.
 
 use std::collections::{HashSet, VecDeque};
@@ -17,6 +17,7 @@ const FILE: &str = "local-library-v1.json";
 const MAX_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_LISTS: usize = 1000;
 const MAX_TRACKS: usize = 20000;
+const MAX_TITLE_CHARS: usize = 256;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct Song {
@@ -85,7 +86,82 @@ impl Default for Library {
     }
 }
 
+#[derive(Default)]
+pub(super) struct Editor {
+    new_title: String,
+    active: Option<usize>,
+    rename: String,
+    add_query: String,
+}
+
+enum Change {
+    Create(String),
+    Rename(usize, String),
+    Add(usize, Song),
+    RemoveEntry(usize, usize),
+    MoveEntry(usize, usize, usize),
+    RemoveList(usize),
+    RemoveSong(usize),
+}
+
+fn edit_title(title: &str) -> anyhow::Result<String> {
+    let title = title.trim();
+    anyhow::ensure!(!title.is_empty() && title.chars().count() <= MAX_TITLE_CHARS
+        && !title.chars().any(char::is_control), "invalid playlist title");
+    Ok(title.to_owned())
+}
+
 impl Library {
+    fn unique_title(&self, title: &str, except: Option<usize>) -> bool {
+        let key = title.trim().to_lowercase();
+        !self.playlists.iter().enumerate().any(|(i, list)| Some(i) != except && list.title.trim().to_lowercase() == key)
+    }
+
+    /// All manual edits are staged on a copy, validated and saved before publication.
+    fn edit(&mut self, dir: &Path, change: Change) -> anyhow::Result<()> {
+        let mut next = self.clone();
+        match change {
+            Change::Create(title) => {
+                let title = edit_title(&title)?;
+                anyhow::ensure!(next.unique_title(&title, None), "playlist title already exists");
+                next.playlists.push(Playlist { title, songs: Vec::new() });
+            }
+            Change::Rename(index, title) => {
+                let title = edit_title(&title)?;
+                let list = next.playlists.get(index).ok_or_else(|| anyhow::anyhow!("unknown local playlist"))?;
+                if list.title == title {
+                    return Ok(());
+                }
+                anyhow::ensure!(next.unique_title(&title, Some(index)), "playlist title already exists");
+                next.playlists[index].title = title;
+            }
+            Change::Add(index, song) => {
+                let list = next.playlists.get_mut(index).ok_or_else(|| anyhow::anyhow!("unknown local playlist"))?;
+                anyhow::ensure!(valid_id(&song.id) && !list.songs.iter().any(|s| s.id == song.id), "invalid or duplicate song");
+                list.songs.push(song);
+            }
+            Change::RemoveEntry(index, row) => {
+                let list = next.playlists.get_mut(index).ok_or_else(|| anyhow::anyhow!("unknown local playlist"))?;
+                anyhow::ensure!(row < list.songs.len(), "unknown playlist entry");
+                list.songs.remove(row);
+            }
+            Change::MoveEntry(index, from, to) => {
+                let list = next.playlists.get_mut(index).ok_or_else(|| anyhow::anyhow!("unknown local playlist"))?;
+                anyhow::ensure!(from < list.songs.len() && to < list.songs.len(), "invalid entry position");
+                if from == to {
+                    return Ok(());
+                }
+                let song = list.songs.remove(from);
+                list.songs.insert(to, song);
+            }
+            Change::RemoveList(index) => return self.remove(dir, index),
+            Change::RemoveSong(index) => return self.remove_song(dir, index),
+        }
+        next.store(dir)?;
+        *self = next;
+        Ok(())
+    }
+
     pub(super) fn load(dir: &Path) -> anyhow::Result<Self> {
         let file = match std::fs::File::open(dir.join(FILE)) {
             Ok(file) => file,
@@ -264,8 +340,15 @@ fn begin_import(app: &mut App) {
     }
 }
 
-fn song_rows(ui: &mut egui::Ui, songs: &[Song], query: &str, hide_explicit: bool, can_remove: bool,
-    actions: &mut Vec<Action>, remove: &mut Option<usize>) {
+#[derive(Clone, Copy)]
+enum RowMode {
+    Individual,
+    Playlist(usize),
+    ReadOnly,
+}
+
+fn song_rows(ui: &mut egui::Ui, songs: &[Song], query: &str, hide_explicit: bool, mode: RowMode,
+    actions: &mut Vec<Action>, change: &mut Option<Change>) {
     let shown: Vec<_> = songs.iter().enumerate().filter(|(_, song)| (!hide_explicit || !song.explicit) && song.matches(query)).collect();
     if shown.is_empty() {
         ui.label("No matching songs");
@@ -274,16 +357,32 @@ fn song_rows(ui: &mut egui::Ui, songs: &[Song], query: &str, hide_explicit: bool
     if ui.button("Play all matching songs").clicked() {
         actions.push(Action::PlayFound(shown.iter().map(|(_, song)| song.to_track()).collect(), 0));
     }
-    // Bounded initial view. Search narrows large lists without changing their saved order.
     for (position, (index, song)) in shown.iter().take(100).enumerate() {
         ui.push_id(index, |ui| {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 if ui.button("Play").clicked() {
                     actions.push(Action::PlayFound(shown.iter().map(|(_, song)| song.to_track()).collect(), position));
                 }
                 ui.label(format!("{} — {}", song.title, song.artists.join(", ")));
-                if can_remove && ui.button("Remove").clicked() {
-                    *remove = Some(*index);
+                match mode {
+                    RowMode::Individual => {
+                        if ui.button("Remove").clicked() {
+                            *change = Some(Change::RemoveSong(*index));
+                        }
+                    }
+                    RowMode::Playlist(list) => {
+                        // Move underlying entries, not positions in the filtered view.
+                        if ui.add_enabled(*index > 0, egui::Button::new("Up")).clicked() {
+                            *change = Some(Change::MoveEntry(list, *index, index.saturating_sub(1)));
+                        }
+                        if ui.add_enabled(*index + 1 < songs.len(), egui::Button::new("Down")).clicked() {
+                            *change = Some(Change::MoveEntry(list, *index, *index + 1));
+                        }
+                        if ui.button("Remove from list").clicked() {
+                            *change = Some(Change::RemoveEntry(list, *index));
+                        }
+                    }
+                    RowMode::ReadOnly => {}
                 }
             });
         });
@@ -291,6 +390,61 @@ fn song_rows(ui: &mut egui::Ui, songs: &[Song], query: &str, hide_explicit: bool
     if shown.len() > 100 {
         ui.label(format!("{} more matching songs; use search to narrow the list", shown.len() - 100));
     }
+}
+
+/// Search only metadata already imported. Keep the first copy of each id and
+/// never offer a song already in the destination. No network or account edits.
+fn add_candidates<'a>(library: &'a Library, index: usize, query: &str, hide_explicit: bool) -> Vec<&'a Song> {
+    let Some(list) = library.playlists.get(index) else { return Vec::new() };
+    let mut seen: HashSet<&str> = list.songs.iter().map(|s| s.id.as_str()).collect();
+    library.songs.iter().chain(library.playlists.iter().flat_map(|p| p.songs.iter()))
+        .filter(|s| (!hide_explicit || !s.explicit) && s.matches(query) && seen.insert(s.id.as_str()))
+        .take(51).collect()
+}
+
+fn edit_panel(ui: &mut egui::Ui, library: &Library, index: usize, editor: &mut Editor, hide_explicit: bool, change: &mut Option<Change>) {
+    let list = &library.playlists[index];
+    if editor.active != Some(index) {
+        if ui.button("Edit local playlist").clicked() {
+            editor.active = Some(index);
+            editor.rename = list.title.clone();
+            editor.add_query.clear();
+        }
+        return;
+    }
+    ui.horizontal_wrapped(|ui| {
+        ui.add(egui::TextEdit::singleline(&mut editor.rename).char_limit(MAX_TITLE_CHARS));
+        if ui.add_enabled(!editor.rename.trim().is_empty() && editor.rename.trim() != list.title, egui::Button::new("Rename")).clicked() {
+            *change = Some(Change::Rename(index, editor.rename.clone()));
+        }
+        if ui.button("Done editing").clicked() {
+            editor.active = None;
+        }
+    });
+    ui.label("Move Up / Down changes the saved order, including entries hidden by filters.");
+    ui.collapsing("Add imported songs", |ui| {
+        ui.add(egui::TextEdit::singleline(&mut editor.add_query).hint_text("Find songs in Local Library").char_limit(256));
+        let query = editor.add_query.trim().to_lowercase();
+        let candidates = add_candidates(library, index, &query, hide_explicit);
+        if candidates.is_empty() {
+            ui.label("No other matching imported songs. Import a song or playlist first.");
+        }
+        egui::ScrollArea::vertical().id_salt(("local-add", index)).max_height(180.0).show(ui, |ui| {
+            for song in candidates.iter().take(50) {
+                ui.push_id(&song.id, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.add_enabled(list.songs.len() < MAX_TRACKS, egui::Button::new("Add")).clicked() {
+                            *change = Some(Change::Add(index, (*song).clone()));
+                        }
+                        ui.label(format!("{} — {}", song.title, song.artists.join(", ")));
+                    });
+                });
+            }
+        });
+        if candidates.len() > 50 {
+            ui.label("More results available; narrow the search.");
+        }
+    });
 }
 
 #[derive(Clone, Debug)]
@@ -512,8 +666,7 @@ pub(super) fn panel(app: &mut App, ui: &mut egui::Ui) {
         ui.label("Local Library could not be read. Imports are disabled to protect the existing file.");
         return;
     };
-    let mut remove = None;
-    let mut remove_song = None;
+    let mut change = None;
     let mut import = false;
     let mut cancel = false;
     ui.collapsing(format!("Local Library ({} lists, {} individual songs)", library.playlists.len(), library.songs.len()), |ui| {
@@ -527,11 +680,18 @@ pub(super) fn panel(app: &mut App, ui: &mut egui::Ui) {
                 import = ui.add_enabled(!app.local_batch.running(), egui::Button::new("Import link")).clicked();
             }
         });
+        ui.horizontal_wrapped(|ui| {
+            ui.add(egui::TextEdit::singleline(&mut app.local_editor.new_title).hint_text("New local playlist").char_limit(MAX_TITLE_CHARS));
+            if ui.add_enabled(!app.local_editor.new_title.trim().is_empty() && library.playlists.len() < MAX_LISTS,
+                egui::Button::new("Create playlist")).clicked() {
+                change = Some(Change::Create(app.local_editor.new_title.clone()));
+            }
+        });
         ui.add(egui::TextEdit::singleline(&mut app.local_library_search).hint_text("Search local music").char_limit(256));
         let query = app.local_library_search.trim().to_lowercase();
         ui.push_id("individual-songs", |ui| {
             ui.collapsing(format!("Local Songs ({})", library.songs.len()), |ui| {
-                song_rows(ui, &library.songs, &query, app.hide_explicit, true, &mut app.actions, &mut remove_song);
+                song_rows(ui, &library.songs, &query, app.hide_explicit, RowMode::Individual, &mut app.actions, &mut change);
             });
         });
         if library.playlists.is_empty() {
@@ -544,10 +704,15 @@ pub(super) fn panel(app: &mut App, ui: &mut egui::Ui) {
             ui.push_id(index, |ui| {
                 ui.collapsing(format!("{} ({} songs)", list.title, list.songs.len()), |ui| {
                     let query = if list.title.to_lowercase().contains(&query) { "" } else { &query };
-                    song_rows(ui, &list.songs, query, app.hide_explicit, false, &mut app.actions, &mut None);
-                    if ui.button("Remove local copy").on_hover_text("Only removes this device's copy, not the YouTube Music playlist.").clicked() {
-                        remove = Some(index);
-                    }
+                    edit_panel(ui, library, index, &mut app.local_editor, app.hide_explicit, &mut change);
+                    let mode = if app.local_editor.active == Some(index) { RowMode::Playlist(index) } else { RowMode::ReadOnly };
+                    song_rows(ui, &list.songs, query, app.hide_explicit, mode, &mut app.actions, &mut change);
+                    ui.menu_button("Remove local copy", |ui| {
+                        if ui.button("Confirm remove local playlist").clicked() {
+                            change = Some(Change::RemoveList(index));
+                            ui.close();
+                        }
+                    });
                 });
             });
         }
@@ -559,13 +724,24 @@ pub(super) fn panel(app: &mut App, ui: &mut egui::Ui) {
     if import {
         begin_import(app);
     }
-    if let Some(index) = remove {
-        let result = app.local_library.as_mut().expect("local library is loaded").remove(app.backend.data_dir(), index);
-        app.toast(if result.is_ok() { "Local copy removed" } else { "Could not remove local copy" });
-    }
-    if let Some(index) = remove_song {
-        let result = app.local_library.as_mut().expect("local library is loaded").remove_song(app.backend.data_dir(), index);
-        app.toast(if result.is_ok() { "Local song removed" } else { "Could not remove local song" });
+    if let Some(change) = change {
+        let created = matches!(&change, Change::Create(_));
+        let removed_list = matches!(&change, Change::RemoveList(_));
+        let result = app.local_library.as_mut().expect("local library is loaded").edit(app.backend.data_dir(), change);
+        if result.is_ok() {
+            if created {
+                app.local_editor.new_title.clear();
+            }
+            if removed_list {
+                // List indices may have shifted, so discard the previous editor target.
+                app.local_editor.active = None;
+                app.local_editor.rename.clear();
+                app.local_editor.add_query.clear();
+            }
+            app.toast("Local library updated");
+        } else {
+            app.toast("Local edit failed (duplicate, invalid entry, limit or storage error); library unchanged");
+        }
     }
 }
 
@@ -623,6 +799,74 @@ mod tests {
         assert!(Library::load(&dir.0).is_err());
         std::fs::write(dir.0.join(FILE), br#"{"version":2,"playlists":[]}"#).unwrap();
         assert!(Library::load(&dir.0).is_err());
+    }
+
+    #[test]
+    fn local_playlist_edits_persist_without_changing_source_copies() {
+        let dir = Temp::new();
+        let mut lib = Library::default();
+        lib.import(&dir.0, "Imported", &[song("abcdefghijk"), song("1234567890a")]).unwrap();
+        lib.edit(&dir.0, Change::Create("  My playlist  ".into())).unwrap();
+        lib.edit(&dir.0, Change::Rename(1, "Renamed".into())).unwrap();
+        let candidates = add_candidates(&lib, 1, "", false);
+        let first = candidates[0].clone();
+        let second = candidates[1].clone();
+        lib.edit(&dir.0, Change::Add(1, first)).unwrap();
+        lib.edit(&dir.0, Change::Add(1, second)).unwrap();
+        lib.edit(&dir.0, Change::MoveEntry(1, 0, 1)).unwrap();
+        assert_eq!(lib.playlists[1].songs[0].id, "1234567890a");
+        lib.edit(&dir.0, Change::RemoveEntry(1, 0)).unwrap();
+        assert_eq!(lib.playlists[1].songs[0].id, "abcdefghijk");
+        assert_eq!(lib.playlists[0].songs.len(), 2);
+        assert_eq!(lib.playlists[0].songs[0].id, "abcdefghijk");
+        assert_eq!(lib.playlists[1].title, "Renamed");
+        assert_eq!(Library::load(&dir.0).unwrap(), lib);
+    }
+
+    #[test]
+    fn duplicate_or_invalid_manual_edits_leave_library_unchanged() {
+        let dir = Temp::new();
+        let mut lib = Library::default();
+        lib.import(&dir.0, "Music", &[song("abcdefghijk")]).unwrap();
+        let original = lib.clone();
+        let bytes = std::fs::read(dir.0.join(FILE)).unwrap();
+        let duplicate = lib.playlists[0].songs[0].clone();
+        for change in [Change::Create(" music ".into()), Change::Create(" ".into()),
+            Change::Rename(0, "\n".into()), Change::Add(0, duplicate),
+            Change::MoveEntry(0, 0, 99), Change::RemoveEntry(0, 99)] {
+            assert!(lib.edit(&dir.0, change).is_err());
+            assert_eq!(lib, original);
+            assert_eq!(std::fs::read(dir.0.join(FILE)).unwrap(), bytes);
+        }
+    }
+
+    #[test]
+    fn failed_edit_write_keeps_memory_and_saved_copy() {
+        let dir = Temp::new();
+        let mut lib = Library::default();
+        lib.edit(&dir.0, Change::Create("Original".into())).unwrap();
+        let original = lib.clone();
+        let not_dir = dir.0.join(FILE);
+        assert!(lib.edit(&not_dir, Change::Rename(0, "Changed".into())).is_err());
+        assert_eq!(lib, original);
+        assert_eq!(Library::load(&dir.0).unwrap(), original);
+    }
+
+    #[test]
+    fn add_candidates_deduplicate_and_respect_explicit_filter() {
+        let dir = Temp::new();
+        let mut lib = Library::default();
+        let clean = song("abcdefghijk");
+        let mut explicit = song("1234567890a");
+        explicit.explicit = true;
+        lib.import(&dir.0, "Source", &[clean.clone(), clean.clone(), explicit]).unwrap();
+        lib.import_song(&dir.0, &clean).unwrap();
+        lib.edit(&dir.0, Change::Create("Destination".into())).unwrap();
+        assert_eq!(add_candidates(&lib, 1, "", true).len(), 1);
+        assert_eq!(add_candidates(&lib, 1, "", false).len(), 2);
+        let selected = add_candidates(&lib, 1, "", true)[0].clone();
+        lib.edit(&dir.0, Change::Add(1, selected)).unwrap();
+        assert!(add_candidates(&lib, 1, "", true).is_empty());
     }
 
     #[test]
