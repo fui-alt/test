@@ -234,6 +234,8 @@ pub enum LinkUse {
     Queue,
     /// Its song shows under the search box.
     Preview,
+    /// Explicit metadata-only import; the request number rejects cancelled answers.
+    LocalImport(u64),
 }
 
 /// What a link turned out to be.
@@ -1631,6 +1633,9 @@ impl Backend {
                     let found = match self.follow(&link, to, me).await {
                         Ok(Some(to)) => Ok(to),
                         Ok(None) => Err(crate::tr!("link-not-found").to_owned()),
+                        Err(_) if matches!(to, LinkUse::LocalImport(_)) => {
+                            Err("Could not read song metadata".to_owned())
+                        }
                         Err(e) => {
                             log::warn!("{what} failed: {e:#}");
                             Err(if !unreachable(&e) {
