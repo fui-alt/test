@@ -486,6 +486,9 @@ impl App {
             Resp::RadioFailed { ask } => {
                 self.radio_pending.take_if(|p| *p == ask);
             }
+            Resp::LocalPlaylist { round, found } => {
+                super::local_library::finish_batch_item(self, round, found);
+            }
             Resp::Link { to: LinkUse::LocalImport(round), found, .. } => {
                 super::local_library::finish_song_import(self, round, found);
             }
@@ -1068,6 +1071,7 @@ impl App {
     /// library and likes load.
     fn on_logged_in(&mut self, v: bool, now: f64) {
         self.local_import_pending = None;
+        self.local_batch.reset();
         // An Undo made meanwhile was the last account's: it isn't sent as this one.
         self.undo = None;
         // So is a question about adding to its playlist.

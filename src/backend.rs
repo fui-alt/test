@@ -56,6 +56,8 @@ pub enum Req {
     /// rather than all of it at the end.
     Playlist { id: String, load: u64, stream: bool },
     Library,
+    /// Read one selected music list for a local copy; never changes the source.
+    LocalPlaylist { id: String, round: u64, epoch: u64, cancel: Arc<AtomicBool> },
     History,
     /// Songs the account uploaded to YouTube Music.
     Uploads,
@@ -175,6 +177,7 @@ impl Req {
             Req::Artist(_) | Req::ArtistReleases { .. } => crate::tr!("ui-artist"),
             Req::Playlist { .. } => crate::tr!("transfer-playlist"),
             Req::Library => crate::tr!("nav-library"),
+            Req::LocalPlaylist { .. } => "Local playlist import",
             Req::History => crate::tr!("nav-history"),
             Req::Uploads => crate::tr!("nav-uploads"),
             Req::Account => crate::tr!("settings-account"),
@@ -523,6 +526,7 @@ pub enum Resp {
     Artist(ArtistPage),
     ArtistReleases { id: String, asked: std::time::Instant, shelf: usize, page: Option<ArtistReleasePage> },
     Library(Library),
+    LocalPlaylist { round: u64, found: Result<Box<Collection>, String> },
     History(Vec<Track>),
     Uploads(Vec<Track>),
     /// An upload was deleted: the uploads as they are now.
@@ -631,6 +635,7 @@ impl Resp {
                 | Resp::SearchIn(_)
                 | Resp::SearchMore { .. }
                 | Resp::Library(_)
+                | Resp::LocalPlaylist { .. }
                 | Resp::History(_)
                 | Resp::Uploads(_)
                 | Resp::Account { .. }
@@ -1295,6 +1300,10 @@ impl Backend {
             Req::DownloadMany { kept, .. } => kept.clone(),
             _ => None,
         };
+        let local_round = match &req {
+            Req::LocalPlaylist { round, .. } => Some(*round),
+            _ => None,
+        };
         let collection = match &req {
             Req::Album { id, load } | Req::Playlist { id, load, .. } => Some((id.clone(), *load)),
             _ => None,
@@ -1368,6 +1377,12 @@ impl Backend {
                 && !matches!(resp, Some(Resp::ArtistReleases { .. }))
             {
                 let _ = this.tx.send(Resp::ArtistReleases { id, asked, shelf, page: None });
+                this.wake();
+            }
+            if let Some(round) = local_round
+                && !matches!(resp, Some(Resp::LocalPlaylist { .. }))
+            {
+                let _ = this.tx.send(Resp::LocalPlaylist { round, found: Err("Could not read playlist".to_owned()) });
                 this.wake();
             }
             let radio_failed = radio_ask.filter(|_| !matches!(resp, Some(Resp::Radio { .. })));
@@ -1497,6 +1512,14 @@ impl Backend {
                     Resp::ArtistReleases { id, asked, shelf, page: page.ok() }
                 },
                 Req::Library => self.library().await?,
+                Req::LocalPlaylist { id, round, epoch, cancel } => {
+                    let found = match tokio::time::timeout(std::time::Duration::from_secs(180),
+                        self.local_playlist(&id, epoch, &cancel)).await {
+                        Ok(Ok(c)) => Ok(Box::new(c)),
+                        _ => Err("Could not read the complete playlist (cancelled, unavailable, or limit reached)".to_owned()),
+                    };
+                    Resp::LocalPlaylist { round, found }
+                },
                 Req::History => Resp::History(ytm::history(api).await?),
                 Req::Uploads => Resp::Uploads(ytm::uploads(api).await?),
                 Req::Account => {
@@ -3206,6 +3229,29 @@ impl Backend {
 
     /// Send a playlist's first page right away, then each next page as it arrives
     /// (YouTube takes about half a second per page of 100). The last one is returned.
+    /// A separate bounded read, not a UI collection load. Do not commit partial lists.
+    async fn local_playlist(&self, id: &str, epoch: u64, cancel: &AtomicBool) -> anyhow::Result<Collection> {
+        let current = || self.api.epoch() == epoch && self.is_logged_in() && !cancel.load(Ordering::Acquire);
+        anyhow::ensure!(local_import_id(id) && current(), "invalid or cancelled local import");
+        let (mut list, mut token, _) = ytm::playlist_start(&self.api, id, true, None).await?;
+        anyhow::ensure!(current() && !list.is_album, "local import no longer current");
+        let mut seen = HashSet::new();
+        while let Some(next) = token.take() {
+            anyhow::ensure!(current() && list.tracks.len() <= 20_000, "local import cancelled or too large");
+            anyhow::ensure!(seen.len() < 250 && !next.is_empty() && seen.insert(next.clone()), "invalid or excessive continuation");
+            let (tracks, _, more) = ytm::playlist_more(&self.api, &next, true).await?;
+            // An empty continuation may mean the parser no longer understands the reply.
+            anyhow::ensure!(current() && !tracks.is_empty(), "incomplete local import");
+            anyhow::ensure!(list.tracks.len().saturating_add(tracks.len()) <= 20_000, "local import too large");
+            list.tracks.extend(tracks);
+            token = more;
+        }
+        anyhow::ensure!(current() && list.tracks.len() <= 20_000, "local import cancelled or too large");
+        // Empty lists are left alone rather than accepting an unrecognized signed-out reply.
+        anyhow::ensure!(!list.tracks.is_empty(), "no available songs");
+        Ok(list)
+    }
+
     async fn stream_playlist(&self, id: String, load: u64, me: bool) -> anyhow::Result<Resp> {
         let (c, mut token, limit) = ytm::playlist_start(&self.api, &id, me, None).await?;
         let mut have = c.tracks.len();
@@ -3337,6 +3383,13 @@ fn popular_new_albums(albums: &[Card], ranked_artists: &[String], preferred_arti
 }
 
 /// "Episodes for later" is listed even when empty; hide it then.
+/// Only music playlists and the two explicitly supported account collections.
+pub(crate) fn local_import_id(id: &str) -> bool {
+    id == "LM" || id == ytm::LIBRARY_SONGS
+        || (id.starts_with("PL") && id.len() > 2 && id.len() <= 128
+            && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')))
+}
+
 fn saved_playlist_visible(card: &Card) -> bool {
     // Digits however they're written around ("12 episodes", "12集").
     card.target != Target::Playlist("SE".into()) || card.subtitle.split(|c: char| !c.is_ascii_digit()).any(|w| w.parse::<u64>().is_ok_and(|n| n > 0))

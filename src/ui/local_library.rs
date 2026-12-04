@@ -1,12 +1,14 @@
 //! Explicit, read-only copies of music lists. Never stores sessions, account identifiers,
 //! stream URLs, artwork URLs, or playlist edit tokens.
 
+use std::collections::{HashSet, VecDeque};
 use std::io::{Read, Write};
 use std::path::Path;
+use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
 
 use serde::{Deserialize, Serialize};
 
-use crate::backend::{LinkTo, LinkUse, Req};
+use crate::backend::{Collection, LinkTo, LinkUse, Req, local_import_id};
 use crate::link::Link;
 use crate::model::{Target, Track};
 use super::{Action, App, Page};
@@ -291,7 +293,221 @@ fn song_rows(ui: &mut egui::Ui, songs: &[Song], query: &str, hide_explicit: bool
     }
 }
 
+#[derive(Clone, Debug)]
+struct Choice {
+    id: String,
+    title: String,
+}
+
+#[derive(Default)]
+pub(super) struct Batch {
+    selected: HashSet<String>,
+    queued: VecDeque<Choice>,
+    pending: Option<(u64, Choice)>,
+    cancel: Option<Arc<AtomicBool>>,
+    epoch: u64,
+    total: usize,
+    imported: usize,
+    duplicates: usize,
+    failed: usize,
+    unavailable: u64,
+    stopped: bool,
+}
+
+impl Batch {
+    fn running(&self) -> bool {
+        self.cancel.is_some()
+    }
+
+    fn stop(&mut self) {
+        if let Some(flag) = self.cancel.take() {
+            flag.store(true, Ordering::Release);
+        }
+        self.queued.clear();
+        self.pending = None;
+        self.stopped = true;
+    }
+
+    pub(super) fn reset(&mut self) {
+        self.stop();
+        *self = Self::default();
+    }
+
+    fn prepare(&mut self, choices: Vec<Choice>, epoch: u64) {
+        self.total = choices.len();
+        self.queued = choices.into();
+        self.pending = None;
+        self.cancel = Some(Arc::new(AtomicBool::new(false)));
+        self.epoch = epoch;
+        self.imported = 0;
+        self.duplicates = 0;
+        self.failed = 0;
+        self.unavailable = 0;
+        self.stopped = false;
+    }
+}
+
+fn batch_choices(cards: &[crate::model::Card]) -> Vec<Choice> {
+    let mut choices = vec![
+        Choice { id: super::LIKED_MUSIC.to_owned(), title: "Liked Songs".to_owned() },
+        Choice { id: super::LIBRARY_SONGS.to_owned(), title: "Saved Songs".to_owned() },
+    ];
+    let mut seen: HashSet<_> = choices.iter().map(|c| c.id.clone()).collect();
+    for card in cards {
+        if let Target::Playlist(id) = &card.target
+            && local_import_id(id)
+            && seen.insert(id.clone())
+        {
+            choices.push(Choice { id: id.clone(), title: card.title.clone() });
+        }
+    }
+    choices
+}
+
+fn batch_current(app: &App) -> bool {
+    app.logged_in && app.switching_to.is_none()
+        && app.backend.playlist_cache_scope().is_some()
+        && app.backend.playlist_cache_scope() == app.offline_playlist_scope
+}
+
+fn advance_batch(app: &mut App) {
+    if !app.local_batch.running() {
+        return;
+    }
+    if !batch_current(app) || app.backend.api().epoch() != app.local_batch.epoch {
+        app.local_batch.reset();
+        app.toast("Import stopped because the account changed");
+        return;
+    }
+    let Some(choice) = app.local_batch.queued.pop_front() else {
+        app.local_batch.cancel = None;
+        app.toast("Selected library import finished; see summary");
+        return;
+    };
+    let Some(cancel) = app.local_batch.cancel.clone() else { return };
+    app.local_import_round = app.local_import_round.wrapping_add(1);
+    let round = app.local_import_round;
+    let id = choice.id.clone();
+    app.local_batch.pending = Some((round, choice));
+    app.backend.request(Req::LocalPlaylist { id, round, epoch: app.local_batch.epoch, cancel });
+}
+
+pub(super) fn finish_batch_item(app: &mut App, round: u64, found: Result<Box<Collection>, String>) {
+    if !app.local_batch.pending.as_ref().is_some_and(|(asked, _)| *asked == round) {
+        return;
+    }
+    if !batch_current(app) || app.backend.api().epoch() != app.local_batch.epoch {
+        app.local_batch.reset();
+        return;
+    }
+    let Some((_, choice)) = app.local_batch.pending.take() else { return };
+    let result = found.ok().filter(|c| c.id == choice.id && !c.is_album)
+        .and_then(|c| {
+            let title = if matches!(choice.id.as_str(), super::LIKED_MUSIC | super::LIBRARY_SONGS) || c.title.trim().is_empty() {
+                &choice.title
+            } else {
+                &c.title
+            };
+            let unavailable = c.count.unwrap_or(c.tracks.len() as u64).saturating_sub(c.tracks.len() as u64);
+            app.local_library.as_mut()?.import(app.backend.data_dir(), title, &c.tracks).ok().map(|added| (added, unavailable))
+        });
+    match result {
+        Some((added, unavailable)) => {
+            if added {
+                app.local_batch.imported += 1;
+            } else {
+                app.local_batch.duplicates += 1;
+            }
+            app.local_batch.unavailable = app.local_batch.unavailable.saturating_add(unavailable);
+            app.local_batch.selected.remove(&choice.id);
+        }
+        None => app.local_batch.failed += 1,
+    }
+    advance_batch(app);
+}
+
+fn batch_panel(app: &mut App, ui: &mut egui::Ui) {
+    if app.local_batch.running()
+        && (!batch_current(app) || app.backend.api().epoch() != app.local_batch.epoch)
+    {
+        app.local_batch.reset();
+    }
+    if !batch_current(app) {
+        return;
+    }
+    let Some(source) = &app.library else {
+        ui.label("Load your YouTube Music library to import selected lists.");
+        return;
+    };
+    if source.playlists_failed {
+        ui.label("Refresh your YouTube Music library before importing.");
+        return;
+    }
+    let choices = batch_choices(&source.playlists);
+    let mut start = false;
+    let mut cancel = false;
+    ui.collapsing("Import selected YouTube Music lists", |ui| {
+        ui.label("Copies music metadata to this device. No changes to your account. Copies already saved remain if you cancel.");
+        let batch = &mut app.local_batch;
+        if batch.running() {
+            let done = batch.imported + batch.duplicates + batch.failed;
+            ui.add(egui::ProgressBar::new(done as f32 / batch.total.max(1) as f32).text(format!("{done} / {}", batch.total)));
+            if let Some((_, choice)) = &batch.pending {
+                ui.label(format!("Reading {}", choice.title));
+            }
+            cancel = ui.button("Cancel remaining imports").clicked();
+        } else {
+            batch.selected.retain(|id| choices.iter().any(|c| &c.id == id));
+            ui.horizontal(|ui| {
+                if ui.button("Select all").clicked() {
+                    batch.selected = choices.iter().take(MAX_LISTS).map(|c| c.id.clone()).collect();
+                }
+                if ui.button("Clear selection").clicked() {
+                    batch.selected.clear();
+                }
+            });
+            egui::ScrollArea::vertical().id_salt("local-batch-choices").max_height(240.0).show(ui, |ui| {
+                for choice in &choices {
+                    ui.push_id(&choice.id, |ui| {
+                        let mut selected = batch.selected.contains(&choice.id);
+                        let enabled = selected || batch.selected.len() < MAX_LISTS;
+                        if ui.add_enabled(enabled, egui::Checkbox::new(&mut selected, &choice.title)).changed() {
+                            if selected {
+                                batch.selected.insert(choice.id.clone());
+                            } else {
+                                batch.selected.remove(&choice.id);
+                            }
+                        }
+                    });
+                }
+            });
+            start = ui.add_enabled(!batch.selected.is_empty() && app.local_import_pending.is_none(),
+                egui::Button::new(format!("Import {} selected (or retry)", batch.selected.len()))).clicked();
+        }
+        if batch.total > 0 {
+            ui.label(format!("{} imported · {} already saved · {} failed · {} unavailable songs{}",
+                batch.imported, batch.duplicates, batch.failed, batch.unavailable,
+                if batch.stopped { " · cancelled" } else { "" }));
+            if !batch.running() && batch.failed > 0 {
+                ui.label("Failed lists stay selected. You can retry them.");
+            }
+        }
+    });
+    if cancel {
+        app.local_batch.stop();
+        app.toast("Remaining imports cancelled");
+    }
+    if start {
+        let selected = choices.into_iter().filter(|c| app.local_batch.selected.contains(&c.id)).collect();
+        app.local_batch.prepare(selected, app.backend.api().epoch());
+        advance_batch(app);
+    }
+}
+
 pub(super) fn panel(app: &mut App, ui: &mut egui::Ui) {
+    if app.local_library.is_some() {
+        batch_panel(app, ui);
+    }
     let Some(library) = &app.local_library else {
         ui.label("Local Library could not be read. Imports are disabled to protect the existing file.");
         return;
@@ -308,7 +524,7 @@ pub(super) fn panel(app: &mut App, ui: &mut egui::Ui) {
                 ui.spinner();
                 cancel = ui.button("Cancel").clicked();
             } else {
-                import = ui.button("Import link").clicked();
+                import = ui.add_enabled(!app.local_batch.running(), egui::Button::new("Import link")).clicked();
             }
         });
         ui.add(egui::TextEdit::singleline(&mut app.local_library_search).hint_text("Search local music").char_limit(256));
@@ -407,6 +623,35 @@ mod tests {
         assert!(Library::load(&dir.0).is_err());
         std::fs::write(dir.0.join(FILE), br#"{"version":2,"playlists":[]}"#).unwrap();
         assert!(Library::load(&dir.0).is_err());
+    }
+
+    #[test]
+    fn batch_only_accepts_music_collection_ids() {
+        for id in ["LM", super::super::LIBRARY_SONGS, "PLabc_123-"] {
+            assert!(local_import_id(id));
+        }
+        for id in ["PL", "SE", "RDabc", "OLAK5uy_abc", "https://example.invalid", "PLabc?token=x"] {
+            assert!(!local_import_id(id));
+        }
+        let choices = batch_choices(&[]);
+        assert_eq!(choices.len(), 2);
+        assert_ne!(choices[0].id, choices[1].id);
+    }
+
+    #[test]
+    fn cancelling_batch_invalidates_pending_work_but_retains_selection_for_retry() {
+        let choices = batch_choices(&[]);
+        let mut batch = Batch::default();
+        batch.selected.insert(choices[0].id.clone());
+        batch.prepare(choices, 7);
+        let flag = batch.cancel.clone().unwrap();
+        batch.pending = batch.queued.pop_front().map(|choice| (1, choice));
+        batch.stop();
+        assert!(flag.load(Ordering::Acquire));
+        assert!(batch.pending.is_none() && batch.queued.is_empty() && !batch.running());
+        assert_eq!(batch.selected.len(), 1);
+        batch.reset();
+        assert!(batch.selected.is_empty());
     }
 
     #[test]
