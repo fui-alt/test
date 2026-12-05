@@ -524,6 +524,9 @@ fn wanted(tag: &str, current: &str, nightly: bool) -> bool {
     newer(tag, current) || (!nightly && is_nightly(current) && !is_nightly(tag) && !tag.is_empty() && tag.trim_start_matches('v') != current)
 }
 
+// Fork builds intentionally do not auto-install upstream releases.
+fn allow_automatic_install() -> bool { false }
+
 impl Updater {
     pub fn new(data_dir: &Path, nightly: bool, wake: impl Fn() + Send + Sync + 'static) -> Self {
         let dir = data_dir.join("updates");
@@ -693,7 +696,9 @@ impl Updater {
         let version = tag.trim_start_matches('v').to_owned();
         // A Flatpak downloads nothing, so it doesn't wait for an asset (and there's none
         // for every architecture it may run on): the link is to the release's page.
-        if flatpak() {
+        // This fork must not silently replace itself with an upstream binary.
+        // Keep release notifications, but require manual review and installation.
+        if flatpak() || !allow_automatic_install() {
             log::info!("update: {version} is out");
             return Ok(State::Available { url: format!("{RELEASES}/tag/{tag}"), version });
         }
@@ -777,6 +782,7 @@ impl Updater {
     /// Run the downloaded installer silently once this process has exited, then
     /// (if `relaunch`) start the updated app.
     pub fn install(&self, relaunch: bool) {
+        if !allow_automatic_install() { return; }
         let State::Ready { installer, .. } = self.state() else { return };
         // An AppImage's binary is in its image, gone once it exits: the image file is
         // what's replaced and started again.

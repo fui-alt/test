@@ -72,7 +72,7 @@ fn replaced(data_dir: &Path) -> PathBuf {
 /// the background; this one goes on being used meanwhile.
 pub fn installed(http: &reqwest::Client, data_dir: &Path) -> Option<PathBuf> {
     let bin = bin(data_dir);
-    if !bin.is_file() {
+    if !crate::vault::verified_binary(&bin) {
         return None;
     }
     #[cfg(windows)]
@@ -115,7 +115,7 @@ async fn fetch(http: &reqwest::Client, data_dir: &Path) -> anyhow::Result<String
     let dir = data_dir.join("node");
     let bin = bin(data_dir);
     let have = std::fs::read_to_string(version_file(data_dir)).unwrap_or_default();
-    if have.trim() == version && bin.is_file() {
+    if have.trim() == version && crate::vault::verified_binary(&bin) {
         std::fs::write(version_file(data_dir), &version)?;
         return Ok(version);
     }
@@ -147,6 +147,7 @@ async fn fetch(http: &reqwest::Client, data_dir: &Path) -> anyhow::Result<String
         std::fs::rename(&bin, &old)?;
     }
     std::fs::rename(&tmp, &bin)?;
+    crate::vault::remember_binary(&bin, &node)?;
     std::fs::write(version_file(data_dir), &version)?;
     Ok(version)
 }
