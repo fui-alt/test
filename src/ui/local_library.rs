@@ -358,7 +358,7 @@ fn page_bounds(total: usize, requested: usize, size: usize) -> (usize, usize, st
 /// UI-only paging. A changed filter starts at page one; deletion cannot leave
 /// the user on an out-of-bounds page. Underlying row indices remain unchanged.
 fn page_controls(ui: &mut egui::Ui, query: &str, total: usize, size: usize, salt: &str) -> std::ops::Range<usize> {
-    let id = ui.id().with(salt);
+    let id = ui.scope_id().with(salt);
     let mut cursor = ui.data(|d| d.get_temp::<PageCursor>(id)).unwrap_or_default();
     if cursor.query != query {
         cursor.query = query.to_owned();
