@@ -271,7 +271,7 @@ pub(super) fn import_button(app: &mut App, ui: &mut egui::Ui, id: &str, title: O
     }
     let ready = opened.complete && !app.lists.loading(id) && !app.lists.moving(id)
         && !app.sorting.contains_key(id) && app.local_library.is_some()
-        && app.backend.playlist_cache_scope() == app.offline_playlist_scope;
+        && import_scope_current(app);
     let clicked = ui.add_enabled(ready, egui::Button::new("Import to Local Library"))
         .on_hover_text("Copy the loaded list to this device. It stays after sign-out. No audio is downloaded.").clicked();
     if !clicked {
@@ -303,12 +303,26 @@ fn import_link(text: &str) -> Option<Link> {
     }
 }
 
+fn import_scope_current(app: &App) -> bool {
+    app.switching_to.is_none()
+        && app.backend.playlist_cache_scope() == app.offline_playlist_scope
+}
+
+/// A terminal reply may clear only its own pending operation. Never accept
+/// metadata after cancellation, an account change or the start of a switch.
+fn take_song_reply(pending: &mut Option<(u64, u64)>, round: u64, epoch: u64, scope_current: bool) -> bool {
+    if !pending.is_some_and(|(asked, _)| asked == round) {
+        return false;
+    }
+    pending.take() == Some((round, epoch)) && scope_current
+}
+
 pub(super) fn finish_song_import(app: &mut App, round: u64, found: Result<LinkTo, String>) {
     let epoch = app.backend.api().epoch();
-    if app.local_import_pending != Some((round, epoch)) {
+    let scope_current = import_scope_current(app);
+    if !take_song_reply(&mut app.local_import_pending, round, epoch, scope_current) {
         return;
     }
-    app.local_import_pending = None;
     let Ok(LinkTo::Song(track)) = found else {
         app.toast("Could not import song");
         return;
@@ -325,6 +339,10 @@ pub(super) fn finish_song_import(app: &mut App, round: u64, found: Result<LinkTo
 }
 
 fn begin_import(app: &mut App) {
+    if !import_scope_current(app) {
+        app.toast("Wait for the account change to finish before importing");
+        return;
+    }
     match import_link(&app.local_import_url) {
         Some(Link::Page(Target::Playlist(id))) => {
             // Reuse the paginated collection page and its explicit copy button.
@@ -562,9 +580,7 @@ fn batch_choices(cards: &[crate::model::Card]) -> Vec<Choice> {
 }
 
 fn batch_current(app: &App) -> bool {
-    app.logged_in && app.switching_to.is_none()
-        && app.backend.playlist_cache_scope().is_some()
-        && app.backend.playlist_cache_scope() == app.offline_playlist_scope
+    app.logged_in && app.offline_playlist_scope.is_some() && import_scope_current(app)
 }
 
 fn advance_batch(app: &mut App) {
@@ -714,6 +730,7 @@ pub(super) fn panel(app: &mut App, ui: &mut egui::Ui) {
         ui.label("Local Library could not be read. Imports are disabled to protect the existing file.");
         return;
     };
+    let scope_current = import_scope_current(app);
     let mut change = None;
     let mut import = false;
     let mut cancel = false;
@@ -726,7 +743,7 @@ pub(super) fn panel(app: &mut App, ui: &mut egui::Ui) {
                 ui.spinner();
                 cancel = ui.button("Cancel").clicked();
             } else {
-                import = ui.add_enabled(!app.local_batch.running(), egui::Button::new("Import link")).clicked();
+                import = ui.add_enabled(!app.local_batch.running() && scope_current, egui::Button::new("Import link")).clicked();
             }
         });
         ui.horizontal_wrapped(|ui| {
@@ -855,6 +872,22 @@ mod tests {
         assert!(Library::load(&dir.0).is_err());
         std::fs::write(dir.0.join(FILE), br#"{"version":2,"playlists":[]}"#).unwrap();
         assert!(Library::load(&dir.0).is_err());
+    }
+
+    #[test]
+    fn song_reply_never_accepts_cancelled_stale_or_switching_account() {
+        let mut pending = Some((7, 12));
+        assert!(!take_song_reply(&mut pending, 6, 12, true));
+        assert_eq!(pending, Some((7, 12)));
+        assert!(!take_song_reply(&mut pending, 7, 13, true));
+        assert_eq!(pending, None);
+        pending = Some((8, 13));
+        assert!(!take_song_reply(&mut pending, 8, 13, false));
+        assert_eq!(pending, None);
+        assert!(!take_song_reply(&mut pending, 8, 13, true));
+        pending = Some((9, 13));
+        assert!(take_song_reply(&mut pending, 9, 13, true));
+        assert_eq!(pending, None);
     }
 
     #[test]

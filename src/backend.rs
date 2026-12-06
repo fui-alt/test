@@ -1300,6 +1300,12 @@ impl Backend {
             Req::DownloadMany { kept, .. } => kept.clone(),
             _ => None,
         };
+        // A failed or discarded metadata request still needs a terminal reply
+        // to release the matching import UI. Ordinary link opens are unaffected.
+        let local_song = match &req {
+            Req::Link { link, to: LinkUse::LocalImport(round) } => Some((link.clone(), *round)),
+            _ => None,
+        };
         let local_round = match &req {
             Req::LocalPlaylist { round, .. } => Some(*round),
             _ => None,
@@ -1383,6 +1389,12 @@ impl Backend {
                 && !matches!(resp, Some(Resp::LocalPlaylist { .. }))
             {
                 let _ = this.tx.send(Resp::LocalPlaylist { round, found: Err("Could not read playlist".to_owned()) });
+                this.wake();
+            }
+            if let Some((link, round)) = local_song
+                && let Some(failure) = local_song_failure(link, round, resp.as_ref())
+            {
+                let _ = this.tx.send(failure);
                 this.wake();
             }
             let radio_failed = radio_ask.filter(|_| !matches!(resp, Some(Resp::Radio { .. })));
@@ -1653,7 +1665,17 @@ impl Backend {
                     Resp::Radio { seed, tracks, smart, ask }
                 }
                 Req::Link { link, to } => {
-                    let found = match self.follow(&link, to, me).await {
+                    let result = if matches!(to, LinkUse::LocalImport(_)) {
+                        match tokio::time::timeout(std::time::Duration::from_secs(45),
+                            self.follow(&link, to, me)).await
+                        {
+                            Ok(result) => result,
+                            Err(_) => Err(anyhow::anyhow!("local song metadata request timed out")),
+                        }
+                    } else {
+                        self.follow(&link, to, me).await
+                    };
+                    let found = match result {
                         Ok(Some(to)) => Ok(to),
                         Ok(None) => Err(crate::tr!("link-not-found").to_owned()),
                         Err(_) if matches!(to, LinkUse::LocalImport(_)) => {
@@ -3392,6 +3414,32 @@ fn popular_new_albums(albums: &[Card], ranked_artists: &[String], preferred_arti
 }
 
 /// "Episodes for later" is listed even when empty; hide it then.
+/// Return a sanitized terminal failure if the request panicked, was dropped as
+/// stale, or returned something other than the matching local-song reply.
+fn local_song_failure(link: Link, round: u64, resp: Option<&Resp>) -> Option<Resp> {
+    if matches!(resp, Some(Resp::Link { to: LinkUse::LocalImport(asked), .. }) if *asked == round) {
+        return None;
+    }
+    Some(Resp::Link { link, to: LinkUse::LocalImport(round),
+        found: Err("Could not read song metadata".to_owned()) })
+}
+
+#[cfg(test)]
+mod local_song_reply_tests {
+    use super::*;
+
+    #[test]
+    fn missing_or_unrelated_reply_ends_only_the_requested_local_import() {
+        let link = Link::Song { id: "abcdefghijk".into(), list: None, start: None };
+        let failure = local_song_failure(link.clone(), 8, None).unwrap();
+        assert!(matches!(&failure, Resp::Link {
+            link: returned, to: LinkUse::LocalImport(8), found: Err(_)
+        } if returned == &link));
+        assert!(local_song_failure(link.clone(), 8, Some(&failure)).is_none());
+        assert!(local_song_failure(link, 9, Some(&failure)).is_some());
+    }
+}
+
 // Both the explicit batch reader and the ordinary page used for single-list
 // imports must reject incomplete or cyclic continuations. Never treat an
 // unexpected empty page as a successful end of a list.
