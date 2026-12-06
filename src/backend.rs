@@ -3238,10 +3238,11 @@ impl Backend {
         let mut seen = HashSet::new();
         while let Some(next) = token.take() {
             anyhow::ensure!(current() && list.tracks.len() <= 20_000, "local import cancelled or too large");
-            anyhow::ensure!(seen.len() < 250 && !next.is_empty() && seen.insert(next.clone()), "invalid or excessive continuation");
+            check_local_continuation(&mut seen, &next)?;
             let (tracks, _, more) = ytm::playlist_more(&self.api, &next, true).await?;
             // An empty continuation may mean the parser no longer understands the reply.
-            anyhow::ensure!(current() && !tracks.is_empty(), "incomplete local import");
+            check_local_page(tracks.len(), more.as_deref())?;
+            anyhow::ensure!(current(), "local import no longer current");
             anyhow::ensure!(list.tracks.len().saturating_add(tracks.len()) <= 20_000, "local import too large");
             list.tracks.extend(tracks);
             token = more;
@@ -3255,12 +3256,20 @@ impl Backend {
     async fn stream_playlist(&self, id: String, load: u64, me: bool) -> anyhow::Result<Resp> {
         let (c, mut token, limit) = ytm::playlist_start(&self.api, &id, me, None).await?;
         let mut have = c.tracks.len();
+        let strict = local_import_id(&id);
+        let mut seen = HashSet::new();
         let mut resp = Resp::Collection { load, c, more: token.is_some() && have < limit };
         while let Some(t) = token.take().filter(|_| have < limit) {
             let _ = self.tx.send(resp);
             self.wake();
-            // Failing here, the page keeps what came.
+            // Failing here, the page keeps what came, but cannot be imported as complete.
+            if strict {
+                check_local_continuation(&mut seen, &t)?;
+            }
             let (mut tracks, mut set_ids, next) = ytm::playlist_more(&self.api, &t, me).await?;
+            if strict {
+                check_local_page(tracks.len(), next.as_deref())?;
+            }
             tracks.truncate(limit - have);
             set_ids.truncate(limit - have);
             have += tracks.len();
@@ -3383,6 +3392,49 @@ fn popular_new_albums(albums: &[Card], ranked_artists: &[String], preferred_arti
 }
 
 /// "Episodes for later" is listed even when empty; hide it then.
+// Both the explicit batch reader and the ordinary page used for single-list
+// imports must reject incomplete or cyclic continuations. Never treat an
+// unexpected empty page as a successful end of a list.
+const LOCAL_MAX_PAGES: usize = 250;
+
+fn check_local_continuation(seen: &mut HashSet<String>, token: &str) -> anyhow::Result<()> {
+    anyhow::ensure!(seen.len() < LOCAL_MAX_PAGES && !token.is_empty()
+        && seen.insert(token.to_owned()), "invalid or excessive playlist continuation");
+    Ok(())
+}
+
+fn check_local_page(tracks: usize, next: Option<&str>) -> anyhow::Result<()> {
+    anyhow::ensure!(tracks > 0 && next != Some(""), "incomplete playlist response");
+    Ok(())
+}
+
+#[cfg(test)]
+mod local_continuation_tests {
+    use super::*;
+
+    #[test]
+    fn local_continuation_rejects_empty_repeated_and_excessive_tokens() {
+        let mut seen = HashSet::new();
+        assert!(check_local_continuation(&mut seen, "").is_err());
+        assert!(check_local_continuation(&mut seen, "page-a").is_ok());
+        assert!(check_local_continuation(&mut seen, "page-b").is_ok());
+        assert!(check_local_continuation(&mut seen, "page-a").is_err());
+        for i in 2..LOCAL_MAX_PAGES {
+            assert!(check_local_continuation(&mut seen, &format!("page-{i}")).is_ok());
+        }
+        assert!(check_local_continuation(&mut seen, "overflow").is_err());
+    }
+
+    #[test]
+    fn local_continuation_requires_real_rows_even_on_the_last_page() {
+        assert!(check_local_page(0, None).is_err());
+        assert!(check_local_page(0, Some("next")).is_err());
+        assert!(check_local_page(1, Some("")).is_err());
+        assert!(check_local_page(1, Some("next")).is_ok());
+        assert!(check_local_page(1, None).is_ok());
+    }
+}
+
 /// Only music playlists and the two explicitly supported account collections.
 pub(crate) fn local_import_id(id: &str) -> bool {
     id == "LM" || id == ytm::LIBRARY_SONGS

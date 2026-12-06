@@ -266,7 +266,7 @@ impl Library {
 
 pub(super) fn import_button(app: &mut App, ui: &mut egui::Ui, id: &str, title: Option<&str>) {
     let Some(opened) = app.lists.get(id) else { return };
-    if opened.c.is_album || (title.is_none() && opened.c.is_show()) {
+    if !local_import_id(id) || opened.c.is_album || (title.is_none() && opened.c.is_show()) {
         return;
     }
     let ready = opened.complete && !app.lists.loading(id) && !app.lists.moving(id)
@@ -298,7 +298,7 @@ fn import_link(text: &str) -> Option<Link> {
     }
     match crate::link::parse(text)? {
         Link::Song { id, .. } if valid_id(&id) => Some(Link::Song { id, list: None, start: None }),
-        Link::Page(Target::Playlist(id)) if id.starts_with("PL") && id.len() <= 128 => Some(Link::Page(Target::Playlist(id))),
+        Link::Page(Target::Playlist(id)) if id.starts_with("PL") && local_import_id(&id) => Some(Link::Page(Target::Playlist(id))),
         _ => None,
     }
 }
