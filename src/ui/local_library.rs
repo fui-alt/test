@@ -548,6 +548,13 @@ impl Batch {
         *self = Self::default();
     }
 
+    fn retain_available(&mut self, choices: Option<&[Choice]>) {
+        // A failed or unavailable refresh is not evidence that a list disappeared.
+        if let Some(choices) = choices {
+            self.selected.retain(|id| choices.iter().any(|c| &c.id == id));
+        }
+    }
+
     fn prepare(&mut self, choices: Vec<Choice>, epoch: u64) {
         self.total = choices.len();
         self.queued = choices.into();
@@ -651,16 +658,17 @@ fn batch_panel(app: &mut App, ui: &mut egui::Ui) {
     // Keep cancellation/progress available even when a refresh of the source
     // library is in progress or fails. Do not rebuild the source choices mid-run.
     let choices = if app.local_batch.running() {
-        Vec::new()
+        None
     } else if let Some(source) = &app.library {
         if source.playlists_failed {
             ui.label("Refresh your YouTube Music library before importing.");
-            return;
+            None
+        } else {
+            Some(batch_choices(&source.playlists))
         }
-        batch_choices(&source.playlists)
     } else {
         ui.label("Load your YouTube Music library to import selected lists.");
-        return;
+        None
     };
     let mut start = false;
     let mut cancel = false;
@@ -675,32 +683,34 @@ fn batch_panel(app: &mut App, ui: &mut egui::Ui) {
             }
             cancel = ui.button("Cancel remaining imports").clicked();
         } else {
-            batch.selected.retain(|id| choices.iter().any(|c| &c.id == id));
-            ui.horizontal(|ui| {
-                if ui.button("Select all").clicked() {
-                    batch.selected = choices.iter().take(MAX_LISTS).map(|c| c.id.clone()).collect();
-                }
-                if ui.button("Clear selection").clicked() {
-                    batch.selected.clear();
-                }
-            });
-            egui::ScrollArea::vertical().id_salt("local-batch-choices").max_height(240.0).show(ui, |ui| {
-                for choice in &choices {
-                    ui.push_id(&choice.id, |ui| {
-                        let mut selected = batch.selected.contains(&choice.id);
-                        let enabled = selected || batch.selected.len() < MAX_LISTS;
-                        if ui.add_enabled(enabled, egui::Checkbox::new(&mut selected, &choice.title)).changed() {
-                            if selected {
-                                batch.selected.insert(choice.id.clone());
-                            } else {
-                                batch.selected.remove(&choice.id);
+            batch.retain_available(choices.as_deref());
+            if let Some(choices) = &choices {
+                ui.horizontal(|ui| {
+                    if ui.button("Select all").clicked() {
+                        batch.selected = choices.iter().take(MAX_LISTS).map(|c| c.id.clone()).collect();
+                    }
+                    if ui.button("Clear selection").clicked() {
+                        batch.selected.clear();
+                    }
+                });
+                egui::ScrollArea::vertical().id_salt("local-batch-choices").max_height(240.0).show(ui, |ui| {
+                    for choice in choices {
+                        ui.push_id(&choice.id, |ui| {
+                            let mut selected = batch.selected.contains(&choice.id);
+                            let enabled = selected || batch.selected.len() < MAX_LISTS;
+                            if ui.add_enabled(enabled, egui::Checkbox::new(&mut selected, &choice.title)).changed() {
+                                if selected {
+                                    batch.selected.insert(choice.id.clone());
+                                } else {
+                                    batch.selected.remove(&choice.id);
+                                }
                             }
-                        }
-                    });
-                }
-            });
-            start = ui.add_enabled(!batch.selected.is_empty() && app.local_import_pending.is_none(),
-                egui::Button::new(format!("Import {} selected (or retry)", batch.selected.len()))).clicked();
+                        });
+                    }
+                });
+                start = ui.add_enabled(!batch.selected.is_empty() && app.local_import_pending.is_none(),
+                    egui::Button::new(format!("Import {} selected (or retry)", batch.selected.len()))).clicked();
+            }
         }
         if batch.total > 0 {
             ui.label(format!("{} imported · {} already saved · {} failed · {} unavailable songs{}",
@@ -715,7 +725,7 @@ fn batch_panel(app: &mut App, ui: &mut egui::Ui) {
         app.local_batch.stop();
         app.toast("Remaining imports cancelled");
     }
-    if start {
+    if start && let Some(choices) = choices {
         let selected = choices.into_iter().filter(|c| app.local_batch.selected.contains(&c.id)).collect();
         app.local_batch.prepare(selected, app.backend.api().epoch());
         advance_batch(app);
@@ -995,6 +1005,19 @@ mod tests {
         assert_eq!(batch.selected.len(), 1);
         batch.reset();
         assert!(batch.selected.is_empty());
+    }
+
+    #[test]
+    fn unavailable_batch_source_preserves_retry_selection() {
+        let choices = batch_choices(&[]);
+        let mut batch = Batch::default();
+        batch.selected.insert(choices[0].id.clone());
+        batch.selected.insert("PLmissing".to_owned());
+        batch.retain_available(None);
+        assert_eq!(batch.selected.len(), 2);
+        batch.retain_available(Some(&choices));
+        assert_eq!(batch.selected.len(), 1);
+        assert!(batch.selected.contains(&choices[0].id));
     }
 
     #[test]
