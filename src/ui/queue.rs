@@ -552,9 +552,9 @@ impl Queue {
     /// Radio songs for `seed` join the end, without the seed or songs already queued.
     /// Returns whether the song playing was the last one.
     pub fn add_radio(&mut self, seed: &str, tracks: Vec<Track>) -> bool {
-        let have: std::collections::HashSet<String> = self.entries.iter().map(|e| e.track.id.clone()).collect();
+        let mut have: std::collections::HashSet<String> = self.entries.iter().map(|e| e.track.id.clone()).collect();
         let was_at_end = self.at_end();
-        let added: Vec<Track> = tracks.into_iter().filter(|t| t.id != seed && !have.contains(&t.id) && !(self.hide_explicit && t.explicit)).collect();
+        let added: Vec<Track> = tracks.into_iter().filter(|t| t.id != seed && !(self.hide_explicit && t.explicit) && have.insert(t.id.clone())).collect();
         self.elsewhere.extend(added.iter().map(|t| t.id.clone()));
         self.entries.extend(added.into_iter().map(Entry::from));
         was_at_end
@@ -1093,6 +1093,22 @@ mod tests {
         assert!(q.add_radio("seed", vec![track("seed"), track("a"), track("b"), track("c")]));
         assert_eq!(ids(&q), ["seed", "a", "b", "c"]);
         assert!(!q.add_radio("seed", vec![track("d")]));
+    }
+
+    #[test]
+    fn radio_deduplicates_each_response_without_changing_existing_entries() {
+        let mut q = queue(&["seed", "a", "a"], 2, Repeat::Off);
+        q.hide_explicit = true;
+        let mut explicit = track("b");
+        explicit.explicit = true;
+        assert!(q.add_radio("seed", vec![
+            track("seed"), track("a"), explicit, track("b"),
+            track("b"), track("c"), track("c"),
+        ]));
+        assert_eq!(ids(&q), ["seed", "a", "a", "b", "c"]);
+        assert_eq!(q.index, Some(2));
+        assert!(!q.add_radio("seed", vec![track("b"), track("d"), track("d")]));
+        assert_eq!(ids(&q), ["seed", "a", "a", "b", "c", "d"]);
     }
 
     #[test]
