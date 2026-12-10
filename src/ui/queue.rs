@@ -277,7 +277,7 @@ impl Queue {
         let i = self.index?;
         let entry = match self.repeat {
             Repeat::One => None,
-            Repeat::All => self.entries.get(i + 1).or(self.entries.first()),
+            Repeat::All => self.entries.get(i + 1).or_else(|| if self.fill.is_none() { self.entries.first() } else { None }),
             Repeat::Off => self.entries.get(i + 1),
         };
         entry.map(|e| &e.track)
@@ -1159,6 +1159,8 @@ mod tests {
     fn waiting_for_a_playlist_comes_before_repeating_it() {
         let mut q = Queue::new(Repeat::All);
         q.replace(vec![track("a"), track("b")], 1, filling("PL1", 1));
+        // Prefetch must not wrap before playback is allowed to wrap.
+        assert!(q.upcoming().is_none());
         // At the end of what came: it waits rather than starting over.
         assert!(!q.advance());
         assert_eq!(q.index, Some(1));
@@ -1166,6 +1168,7 @@ mod tests {
         let f = q.fill_from("PL1", 1, vec![], false, true).unwrap();
         assert!(f.ran_out && f.was_at_end);
         assert!(q.fill.is_none());
+        assert_eq!(q.upcoming().unwrap().id, "a");
         assert!(q.advance());
         assert_eq!(q.index, Some(0));
     }
