@@ -27,6 +27,7 @@ mod notes;
 mod presence;
 mod nowplaying;
 mod offline_playlists;
+mod local_library;
 mod pace;
 mod pages;
 mod palette;
@@ -580,6 +581,14 @@ pub struct App {
     /// How many of this session's saves `downloads` has (`downloads::saved_since`).
     downloads_seen: usize,
     offline_playlists: offline_playlists::Snapshots,
+    // Explicitly imported music metadata, separate from the account's cache.
+    local_library: Option<local_library::Library>,
+    local_import_url: String,
+    local_import_round: u64,
+    local_import_pending: Option<(u64, u64)>,
+    local_library_search: String,
+    local_batch: local_library::Batch,
+    local_editor: local_library::Editor,
     offline_playlist_scope: Option<(String, String)>,
     offline_playlist: Option<String>,
     offline_play_pending: Option<offline_playlists::PendingPlay>,
@@ -1016,6 +1025,7 @@ impl App {
         let discord_enabled = get("discord_enabled").is_none_or(|v| v == "1");
         let remote_enabled = get("remote_enabled").is_some_and(|v| v == "1");
         let app_icon = crate::appicon::load(backend.data_dir());
+        let local_library = local_library::Library::load(backend.data_dir()).ok();
         let offline_playlist_scope = backend.playlist_cache_scope();
         let offline_playlists = offline_playlists::Snapshots::load(backend.data_dir(), offline_playlist_scope.as_ref());
         let wgpu_renderer = crate::renderer::load(backend.data_dir()) == crate::renderer::Renderer::Wgpu;
@@ -1138,6 +1148,13 @@ impl App {
             uploads: None,
             downloads: None,
             downloads_seen: 0,
+            local_library,
+            local_import_url: String::new(),
+            local_import_round: 0,
+            local_import_pending: None,
+            local_library_search: String::new(),
+            local_batch: Default::default(),
+            local_editor: Default::default(),
             offline_playlists,
             offline_playlist_scope,
             offline_playlist: None,

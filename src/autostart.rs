@@ -90,7 +90,7 @@ mod imp {
     use windows::core::{HSTRING, PCWSTR};
 
     const KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
-    const NAME: &str = "ytm-rs";
+    const NAME: &str = "ytm-rs-fork";
 
     pub fn set(on: bool, exe: &Path) -> anyhow::Result<()> {
         let (key, name) = (HSTRING::from(KEY), HSTRING::from(NAME));

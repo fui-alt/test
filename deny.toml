@@ -1,0 +1,13 @@
+# Windows x64 is the supported release target of this fork.
+# Full Cargo.lock coverage is reported separately by cargo-audit.
+[graph]
+targets = ["x86_64-pc-windows-msvc"]
+
+[advisories]
+# Known vulnerabilities are always errors. Check all reachable unsound crates.
+unsound = "all"
+yanked = "deny"
+# Direct unmaintained dependencies block builds; transitive maintenance
+# notices remain visible in the full cargo-audit output.
+unmaintained = "workspace"
+ignore = []

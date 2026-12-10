@@ -277,7 +277,7 @@ impl Queue {
         let i = self.index?;
         let entry = match self.repeat {
             Repeat::One => None,
-            Repeat::All => self.entries.get(i + 1).or(self.entries.first()),
+            Repeat::All => self.entries.get(i + 1).or_else(|| if self.fill.is_none() { self.entries.first() } else { None }),
             Repeat::Off => self.entries.get(i + 1),
         };
         entry.map(|e| &e.track)
@@ -437,6 +437,8 @@ impl Queue {
         let waiting = self.fill.as_ref().is_some_and(|f| f.ran_out);
         (self.entries, self.elsewhere, self.index, self.fill, self.unshuffled) = (s.entries, s.elsewhere, s.index, s.fill, s.unshuffled);
         self.mixed.clear();
+        // Undo must honor the current explicit-content filter, not the saved queue's.
+        self.drop_explicit();
         for (tracks, more) in s.pages {
             let Some(f) = &self.fill else { break };
             let (id, load) = (f.id.clone(), f.load);
@@ -552,9 +554,9 @@ impl Queue {
     /// Radio songs for `seed` join the end, without the seed or songs already queued.
     /// Returns whether the song playing was the last one.
     pub fn add_radio(&mut self, seed: &str, tracks: Vec<Track>) -> bool {
-        let have: std::collections::HashSet<String> = self.entries.iter().map(|e| e.track.id.clone()).collect();
+        let mut have: std::collections::HashSet<String> = self.entries.iter().map(|e| e.track.id.clone()).collect();
         let was_at_end = self.at_end();
-        let added: Vec<Track> = tracks.into_iter().filter(|t| t.id != seed && !have.contains(&t.id) && !(self.hide_explicit && t.explicit)).collect();
+        let added: Vec<Track> = tracks.into_iter().filter(|t| t.id != seed && !(self.hide_explicit && t.explicit) && have.insert(t.id.clone())).collect();
         self.elsewhere.extend(added.iter().map(|t| t.id.clone()));
         self.entries.extend(added.into_iter().map(Entry::from));
         was_at_end
@@ -997,6 +999,26 @@ mod tests {
     }
 
     #[test]
+    fn undo_respects_explicit_filter_enabled_after_the_change() {
+        let mut q = queue(&["a", "b", "c"], 1, Repeat::Off);
+        q.entries[0].track.explicit = true;
+        let saved = q.remove(0).unwrap();
+        q.hide_explicit = true;
+        q.drop_explicit();
+        assert_eq!(q.restore(saved, |_| true), Some(false));
+        assert_eq!((ids(&q), q.index), (vec!["b", "c"], Some(0)));
+
+        let mut q = queue(&["a", "b", "c", "d"], 1, Repeat::Off);
+        q.entries[0].track.explicit = true;
+        q.entries[2].track.explicit = true;
+        let saved = q.clear().unwrap();
+        q.hide_explicit = true;
+        q.drop_explicit();
+        assert_eq!(q.restore(saved, |_| true), Some(false));
+        assert_eq!((ids(&q), q.index), (vec!["b", "d"], Some(0)));
+    }
+
+    #[test]
     fn undoing_a_clear_brings_back_what_played_and_whats_to_come() {
         let mut q = queue(&["a", "b", "c", "d"], 1, Repeat::Off);
         q.fill = filling("PL1", 7);
@@ -1096,6 +1118,22 @@ mod tests {
     }
 
     #[test]
+    fn radio_deduplicates_each_response_without_changing_existing_entries() {
+        let mut q = queue(&["seed", "a", "a"], 2, Repeat::Off);
+        q.hide_explicit = true;
+        let mut explicit = track("b");
+        explicit.explicit = true;
+        assert!(q.add_radio("seed", vec![
+            track("seed"), track("a"), explicit, track("b"),
+            track("b"), track("c"), track("c"),
+        ]));
+        assert_eq!(ids(&q), ["seed", "a", "a", "b", "c"]);
+        assert_eq!(q.index, Some(2));
+        assert!(!q.add_radio("seed", vec![track("b"), track("d"), track("d")]));
+        assert_eq!(ids(&q), ["seed", "a", "a", "b", "c", "d"]);
+    }
+
+    #[test]
     fn radio_from_the_song_playing_keeps_it() {
         let mut q = queue(&["a", "b", "c"], 1, Repeat::Off);
         q.fill = filling("PL1", 1);
@@ -1143,6 +1181,8 @@ mod tests {
     fn waiting_for_a_playlist_comes_before_repeating_it() {
         let mut q = Queue::new(Repeat::All);
         q.replace(vec![track("a"), track("b")], 1, filling("PL1", 1));
+        // Prefetch must not wrap before playback is allowed to wrap.
+        assert!(q.upcoming().is_none());
         // At the end of what came: it waits rather than starting over.
         assert!(!q.advance());
         assert_eq!(q.index, Some(1));
@@ -1150,6 +1190,7 @@ mod tests {
         let f = q.fill_from("PL1", 1, vec![], false, true).unwrap();
         assert!(f.ran_out && f.was_at_end);
         assert!(q.fill.is_none());
+        assert_eq!(q.upcoming().unwrap().id, "a");
         assert!(q.advance());
         assert_eq!(q.index, Some(0));
     }

@@ -143,7 +143,7 @@ fn main() -> eframe::Result {
     ui::init_titlebar(&data_dir());
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("YT Music")
-        .with_app_id("ytm-rs")
+        .with_app_id("ytm-rs-fork")
         .with_inner_size(DEFAULT_SIZE)
         .with_min_inner_size(MIN_SIZE)
         // Windows, and Linux where the desktop draws none: the app draws its own title
@@ -196,7 +196,7 @@ fn main() -> eframe::Result {
     // `swap_buffers` an hour in) isn't one at start-up and shouldn't switch renderers.
     let started = std::cell::Cell::new(false);
     let run = eframe::run_native(
-        "ytm-rs",
+        "ytm-rs-fork",
         options,
         Box::new(|cc| {
             started.set(true);
@@ -540,14 +540,24 @@ pub fn data_dir() -> std::path::PathBuf {
         return d.into();
     }
     if let Some(dir) = update::portable_dir() {
-        return dir.join("data");
+        return dir.join("data-fork");
     }
-    directories::ProjectDirs::from("", "", "ytm-rs").expect("no home directory").data_dir().to_path_buf()
+    default_data_dir()
+}
+
+pub(crate) fn default_data_dir() -> std::path::PathBuf {
+    directories::ProjectDirs::from("", "", "ytm-rs-fork").expect("no home directory").data_dir().to_path_buf()
 }
 
 #[cfg(test)]
 mod tests {
     use super::{saved_on, use_x11};
+
+    #[test]
+    fn fork_profile_does_not_use_upstream_appdata() {
+        let original = directories::ProjectDirs::from("", "", "ytm-rs").unwrap();
+        assert_ne!(super::default_data_dir(), original.data_dir());
+    }
 
     #[test]
     fn an_x11_window_on_wayland_only_when_wanted() {
