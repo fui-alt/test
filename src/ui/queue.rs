@@ -437,6 +437,8 @@ impl Queue {
         let waiting = self.fill.as_ref().is_some_and(|f| f.ran_out);
         (self.entries, self.elsewhere, self.index, self.fill, self.unshuffled) = (s.entries, s.elsewhere, s.index, s.fill, s.unshuffled);
         self.mixed.clear();
+        // Undo must honor the current explicit-content filter, not the saved queue's.
+        self.drop_explicit();
         for (tracks, more) in s.pages {
             let Some(f) = &self.fill else { break };
             let (id, load) = (f.id.clone(), f.load);
@@ -994,6 +996,26 @@ mod tests {
         // "e" still counts as added, not as what the queue was started from.
         q.index = Some(4);
         assert!(q.plays_elsewhere());
+    }
+
+    #[test]
+    fn undo_respects_explicit_filter_enabled_after_the_change() {
+        let mut q = queue(&["a", "b", "c"], 1, Repeat::Off);
+        q.entries[0].track.explicit = true;
+        let saved = q.remove(0).unwrap();
+        q.hide_explicit = true;
+        q.drop_explicit();
+        assert_eq!(q.restore(saved, |_| true), Some(false));
+        assert_eq!((ids(&q), q.index), (vec!["b", "c"], Some(0)));
+
+        let mut q = queue(&["a", "b", "c", "d"], 1, Repeat::Off);
+        q.entries[0].track.explicit = true;
+        q.entries[2].track.explicit = true;
+        let saved = q.clear().unwrap();
+        q.hide_explicit = true;
+        q.drop_explicit();
+        assert_eq!(q.restore(saved, |_| true), Some(false));
+        assert_eq!((ids(&q), q.index), (vec!["b", "d"], Some(0)));
     }
 
     #[test]
