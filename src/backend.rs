@@ -1104,6 +1104,43 @@ const EARLY_VIDEO_AFTER: std::time::Duration = std::time::Duration::from_millis(
 /// A prefetch has until the song before it ends.
 const PREFETCH_SONG_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
 
+// A session check may wait for a concurrent login. Compare only after acquiring
+// the transition lock and keep the guard through any destructive cleanup.
+async fn lock_session_epoch(
+    lock: &tokio::sync::Mutex<()>,
+    expected: u64,
+    current: impl FnOnce() -> u64,
+) -> Option<tokio::sync::MutexGuard<'_, ()>> {
+    let guard = lock.lock().await;
+    (current() == expected).then_some(guard)
+}
+
+#[cfg(test)]
+mod session_change_tests {
+    use super::lock_session_epoch;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    #[tokio::test]
+    async fn stale_session_check_cannot_clean_up_after_a_new_login() {
+        let lock = tokio::sync::Mutex::new(());
+        let epoch = AtomicU64::new(1);
+        let login = lock.lock().await;
+        let (stale, ()) = tokio::join!(
+            lock_session_epoch(&lock, 1, || epoch.load(Ordering::Relaxed)),
+            async {
+                epoch.store(2, Ordering::Relaxed);
+                drop(login);
+            },
+        );
+        assert!(stale.is_none());
+        let current = lock_session_epoch(&lock, 2, || epoch.load(Ordering::Relaxed)).await;
+        assert!(current.is_some());
+        assert!(lock.try_lock().is_err());
+        drop(current);
+        assert!(lock.try_lock().is_ok());
+    }
+}
+
 #[derive(Clone)]
 pub struct Backend {
     rt: Arc<Runtime>,
@@ -1125,6 +1162,8 @@ pub struct Backend {
     /// Whether the signed-in account has Premium; checked once per sign-in. A failed
     /// check is retried no sooner than `PREMIUM_RETRY` later.
     premium: Arc<tokio::sync::Mutex<Result<bool, Option<std::time::Instant>>>>,
+    /// Serializes session changes, cleanup and login-state notifications.
+    session_change: Arc<tokio::sync::Mutex<()>>,
     /// High quality: with Premium, every song goes through the signed-in web player
     /// for its 256 kbps stream instead of the anonymous 128 kbps one.
     hq: Arc<std::sync::atomic::AtomicBool>,
@@ -1167,7 +1206,7 @@ impl Backend {
         {
             log::warn!("proxy relay: {e:#}");
         }
-        let backend = Self { rt: Arc::new(rt), api, tx, audio, wake, prefetched: Default::default(), staged: Default::default(), current: Default::default(), data_dir, lyrics, translate, jsc, premium: Arc::new(tokio::sync::Mutex::new(Err(None))), hq: Default::default(), backup_stream: Default::default(), clean: Default::default(), visionos_hls: Default::default(), songs: Default::default(), batch: Default::default() };
+        let backend = Self { rt: Arc::new(rt), api, tx, audio, wake, prefetched: Default::default(), staged: Default::default(), current: Default::default(), data_dir, lyrics, translate, jsc, premium: Arc::new(tokio::sync::Mutex::new(Err(None))), session_change: Default::default(), hq: Default::default(), backup_stream: Default::default(), clean: Default::default(), visionos_hls: Default::default(), songs: Default::default(), batch: Default::default() };
         backend.keep_signed_in();
         Ok(backend)
     }
@@ -1199,6 +1238,7 @@ impl Backend {
         // Several requests answered at once ask together; one check is enough.
         static CHECKING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
         let Ok(_one) = CHECKING.try_lock() else { return };
+        let epoch = self.api.epoch();
         if self.api.account().is_none() {
             return;
         }
@@ -1208,10 +1248,16 @@ impl Backend {
         // page), and a refused rotation alone isn't proof either: the clients whose
         // sessions last never sign out on their own.
         for attempt in 0..2 {
+            if self.api.epoch() != epoch {
+                return;
+            }
             if let Err(e) = self.api.rotate().await {
                 log::info!("rotating cookies while checking the session: {e:#}");
             }
             let Some(account) = self.api.account() else { return };
+            if self.api.epoch() != epoch {
+                return;
+            }
             match self.api.session_from_cookie(&account.cookie).await {
                 Ok(_) => return,
                 Err(e) if e.is::<ytmapi::NotSignedIn>() => {
@@ -1227,6 +1273,9 @@ impl Backend {
                 }
             }
         }
+        // Recheck under the same lock as sign-in, sign-out and channel changes.
+        // Do not delete a newer session or send it an old signed-out notification.
+        let Some(_change) = lock_session_epoch(&self.session_change, epoch, || self.api.epoch()).await else { return };
         log::warn!("signed-in session no longer valid");
         let cleanup_ok = self.forget_session().await;
         let _ = self.tx.send(Resp::LoggedIn(false));
@@ -1240,6 +1289,7 @@ impl Backend {
     /// Act as another of the account's channels. Not while likes of a selection or a
     /// transfer are running: they'd go on as the new channel.
     async fn switch_channel(&self, page_id: Option<String>, epoch: u64) -> anyhow::Result<u64> {
+        let _change = self.session_change.lock().await;
         let _likes = LIKES.try_lock().map_err(|_| anyhow::anyhow!(crate::tr!("backend-channel-wait-likes")))?;
         // A Premium check running now is for the old channel: let it finish, then forget it.
         let mut premium = self.premium.lock().await;
@@ -1251,6 +1301,7 @@ impl Backend {
         Ok(epoch)
     }
 
+    // Caller holds session_change through cleanup and notification.
     async fn forget_session(&self) -> bool {
         let removed = self.api.sign_out().is_ok();
         *self.premium.lock().await = Err(None);
@@ -1909,17 +1960,24 @@ impl Backend {
                     Resp::Subscribed { channel_id, on, ok: result.is_ok() }
                 }
                 Req::SetCookie(input) => {
+                    let _change = self.session_change.lock().await;
                     self.set_cookie(&input).await?;
                     *self.premium.lock().await = Err(None);
                     self.warm_signed_in();
                     log::info!("signed in");
-                    Resp::LoggedIn(true)
+                    // Send while locked; the outer request task can finish out of order.
+                    let _ = self.tx.send(Resp::LoggedIn(true));
+                    self.wake();
+                    return Ok(None);
                 }
                 Req::Logout => {
+                    let _change = self.session_change.lock().await;
                     if !self.forget_session().await {
                         let _ = self.tx.send(Resp::Error("Signed out locally; credential cleanup incomplete".into()));
                     }
-                    Resp::LoggedIn(false)
+                    let _ = self.tx.send(Resp::LoggedIn(false));
+                    self.wake();
+                    return Ok(None);
                 }
                 Req::Reachable => Resp::Reachable(ytmapi::reachable(&self.http()).await),
             }))
