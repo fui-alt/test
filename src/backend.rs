@@ -1115,6 +1115,37 @@ async fn lock_session_epoch(
     (current() == expected).then_some(guard)
 }
 
+// Preserve explicit failures and distinguish an unconfirmed mutation from success.
+async fn wait_for_settlement(
+    what: &str,
+    wait: std::time::Duration,
+    work: impl std::future::Future<Output = Option<Resp>>,
+) -> Option<Resp> {
+    match tokio::time::timeout(wait, work).await {
+        Ok(reply) => reply,
+        Err(_) => {
+            log::warn!("{what}: no confirmation before timeout; the change may have reached the server");
+            Some(Resp::Error(format!("{what}: change not confirmed before timeout; check the current state before retrying")))
+        }
+    }
+}
+
+#[cfg(test)]
+mod settlement_tests {
+    use super::{Resp, wait_for_settlement};
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn settlement_preserves_server_failure_and_reports_unconfirmed_timeout() {
+        let refused = Resp::DeleteFailed { error: "refused".into() };
+        let reply = wait_for_settlement("delete", Duration::from_secs(1), async { Some(refused) }).await;
+        assert!(matches!(reply, Some(Resp::DeleteFailed { error }) if error == "refused"));
+        let reply = wait_for_settlement("delete", Duration::ZERO, std::future::pending()).await;
+        assert!(matches!(reply, Some(Resp::Error(error)) if error.contains("not confirmed")));
+        assert!(wait_for_settlement("delete", Duration::from_secs(1), async { None }).await.is_none());
+    }
+}
+
 #[cfg(test)]
 mod session_change_tests {
     use super::lock_session_epoch;
@@ -1524,13 +1555,17 @@ impl Backend {
         }
     }
 
-    /// A request answered before this returns (or given up on after a few seconds), its
-    /// answer dropped: for the app closing, which can't wait for one.
+    /// Settle an Undo before closing, signing out or switching channels. Keep the
+    /// bounded wait, but deliver the result while the UI can still handle it.
     pub fn request_now(&self, req: Req) {
         let what = req.name();
-        // In the runtime: a timeout made outside it panics.
-        if self.rt.block_on(async { tokio::time::timeout(std::time::Duration::from_secs(3), self.handle(req)).await }).is_err() {
-            log::warn!("{what}: no answer before closing");
+        let epoch = self.api.epoch();
+        // In the runtime: a timeout made outside it panics. Never retry a mutation
+        // on timeout: the server might already have applied it.
+        let reply = self.rt.block_on(wait_for_settlement(what, std::time::Duration::from_secs(3), self.handle(req)));
+        if let Some(resp) = reply.filter(|_| self.api.epoch() == epoch) {
+            let _ = self.tx.send(resp);
+            self.wake();
         }
     }
 
