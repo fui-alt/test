@@ -280,7 +280,9 @@ impl Queue {
             Repeat::All => self.entries.get(i + 1).or_else(|| if self.fill.is_none() { self.entries.first() } else { None }),
             Repeat::Off => self.entries.get(i + 1),
         };
-        entry.map(|e| &e.track)
+        // The currently playing explicit track can remain in the queue until it
+        // finishes. Repeat All must not prefetch it when advance would refuse it.
+        entry.map(|e| &e.track).filter(|t| !self.hide_explicit || !t.explicit)
     }
 
     /// A song started: it no longer waits for a playlist's next songs.
@@ -946,6 +948,26 @@ mod tests {
         let q = queue(&["a", "b"], 0, Repeat::One);
         assert!(q.upcoming().is_none());
         let q = queue(&["a", "b"], 0, Repeat::Off);
+        assert_eq!(q.upcoming().unwrap().id, "b");
+    }
+
+    #[test]
+    fn upcoming_respects_explicit_filter_when_repeating_all() {
+        let mut q = queue(&["a"], 0, Repeat::All);
+        q.entries[0].track.explicit = true;
+        assert_eq!(q.upcoming().unwrap().id, "a");
+        q.hide_explicit = true;
+        q.drop_explicit();
+        assert_eq!(q.current().unwrap().id, "a");
+        assert!(q.upcoming().is_none());
+        assert!(!q.advance());
+        q.fill = filling("PL1", 1);
+        assert!(q.upcoming().is_none());
+        assert!(!q.advance());
+        q.fill_from("PL1", 1, vec![track("b")], false, true).unwrap();
+        assert_eq!(q.upcoming().unwrap().id, "b");
+        assert!(q.advance());
+        assert_eq!(ids(&q), ["b"]);
         assert_eq!(q.upcoming().unwrap().id, "b");
     }
 
