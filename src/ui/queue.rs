@@ -276,9 +276,12 @@ impl Queue {
     pub fn upcoming(&self) -> Option<&Track> {
         let i = self.index?;
         let entry = match self.repeat {
-            Repeat::One => None,
+            // Repeat One normally replays the current song. If that song was
+            // left to finish when explicit tracks were hidden, playback advances
+            // instead (see App::repeats_one), so prepare its clean successor.
+            Repeat::One if !(self.hide_explicit && self.current().is_some_and(|t| t.explicit)) => None,
             Repeat::All => self.entries.get(i + 1).or_else(|| if self.fill.is_none() { self.entries.first() } else { None }),
-            Repeat::Off => self.entries.get(i + 1),
+            Repeat::One | Repeat::Off => self.entries.get(i + 1),
         };
         // The currently playing explicit track can remain in the queue until it
         // finishes. Repeat All must not prefetch it when advance would refuse it.
@@ -949,6 +952,35 @@ mod tests {
         assert!(q.upcoming().is_none());
         let q = queue(&["a", "b"], 0, Repeat::Off);
         assert_eq!(q.upcoming().unwrap().id, "b");
+    }
+
+    #[test]
+    fn repeat_one_prefetches_clean_successor_when_current_becomes_hidden() {
+        let mut q = queue(&["a", "b", "c"], 0, Repeat::One);
+        q.entries[0].track.explicit = true;
+        q.entries[1].track.explicit = true;
+        assert!(q.upcoming().is_none());
+        q.hide_explicit = true;
+        q.drop_explicit();
+        assert_eq!(ids(&q), ["a", "c"]);
+        assert_eq!(q.upcoming().unwrap().id, "c");
+        assert!(q.advance());
+        assert_eq!(ids(&q), ["c"]);
+        assert!(q.upcoming().is_none());
+        // With no clean successor, do not wrap or prefetch the explicit song.
+        let mut q = queue(&["a"], 0, Repeat::One);
+        q.entries[0].track.explicit = true;
+        q.hide_explicit = true;
+        q.drop_explicit();
+        assert!(q.upcoming().is_none());
+        assert!(!q.advance());
+        q.fill = filling("PL1", 1);
+        assert!(q.upcoming().is_none());
+        assert!(!q.advance());
+        q.fill_from("PL1", 1, vec![track("b")], false, true).unwrap();
+        assert_eq!(q.upcoming().unwrap().id, "b");
+        assert!(q.advance());
+        assert!(q.upcoming().is_none());
     }
 
     #[test]
