@@ -1079,6 +1079,11 @@ fn take_staged_generation(staged: &mut Option<StagedNext>, generation: u64) -> O
     }
 }
 
+/// `at` moved by `ms`, not before the start.
+fn shifted(at: Duration, ms: i64) -> Duration {
+    Duration::from_millis((at.as_millis() as i64).saturating_add(ms).max(0) as u64)
+}
+
 #[cfg(test)]
 mod gapless_event_tests {
     use super::{StagedNext, Track, take_staged_generation};
@@ -1099,9 +1104,4 @@ mod gapless_event_tests {
         assert!(staged.is_none());
         assert!(take_staged_generation(&mut staged, 4).is_none());
     }
-}
-
-/// `at` moved by `ms`, not before the start.
-fn shifted(at: Duration, ms: i64) -> Duration {
-    Duration::from_millis((at.as_millis() as i64).saturating_add(ms).max(0) as u64)
 }
