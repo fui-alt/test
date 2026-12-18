@@ -35,7 +35,7 @@ pub fn parse(arg: &str) -> Option<String> {
     let arg = arg.trim().trim_matches('"');
     let (scheme, rest) = arg.split_once("://")?;
     let rest = rest.split('#').next().unwrap_or("");
-    if scheme.eq_ignore_ascii_case("ytm-rs") {
+    if scheme.eq_ignore_ascii_case("ytm-rs-fork") || scheme.eq_ignore_ascii_case("ytm-rs") {
         // `jam/CODE`, `jam/CODE/`, or `jam/?c=CODE`.
         let (path, query) = rest.split_once('?').unwrap_or((rest, ""));
         let path = path.trim_end_matches('/');
@@ -128,21 +128,16 @@ fn pipe_name() -> String {
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
         .collect();
-    format!(r"\\.\pipe\ytm-rs-jam-{user}{}", profile_suffix())
+    format!(r"\\.\pipe\ytm-rs-fork-jam-{user}{}", profile_suffix())
 }
 
-/// Empty, or `-HASH` of a dev profile's `YTM_DATA_DIR`.
+/// Hash the selected data folder, so installed and portable profiles do not share a listener.
 #[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
 fn profile_suffix() -> String {
-    match std::env::var_os("YTM_DATA_DIR") {
-        Some(dir) => {
-            use std::hash::{Hash, Hasher};
-            let mut h = std::collections::hash_map::DefaultHasher::new();
-            dir.hash(&mut h);
-            format!("-{:016x}", h.finish())
-        }
-        None => String::new(),
-    }
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    crate::data_dir().hash(&mut h);
+    format!("-{:016x}", h.finish())
 }
 
 /// Where the Linux socket lives: `$XDG_RUNTIME_DIR`, else a directory of our own in the
@@ -432,16 +427,16 @@ mod win {
         }
     }
 
-    /// Register the `ytm-rs:` URL protocol for this user, pointing at this exe.
+    /// Register the `ytm-rs-fork:` URL protocol for this user, pointing at this exe.
     /// Call only from an installed copy, so dev builds don't take the protocol over.
     pub fn register_protocol() {
         match std::env::current_exe() {
             Ok(exe) => {
-                if let Err(e) = register_at(HKEY_CURRENT_USER, r"Software\Classes\ytm-rs", &exe.to_string_lossy()) {
-                    log::warn!("registering the ytm-rs: protocol: {e}");
+                if let Err(e) = register_at(HKEY_CURRENT_USER, r"Software\Classes\ytm-rs-fork", &exe.to_string_lossy()) {
+                    log::warn!("registering the ytm-rs-fork: protocol: {e}");
                 }
             }
-            Err(e) => log::warn!("registering the ytm-rs: protocol: {e}"),
+            Err(e) => log::warn!("registering the ytm-rs-fork: protocol: {e}"),
         }
     }
 
@@ -462,7 +457,7 @@ mod win {
             }
             .ok()
         };
-        set("", "", "URL:ytm-rs Protocol")?;
+        set("", "", "URL:ytm-rs-fork Protocol")?;
         set("", "URL Protocol", "")?;
         set("DefaultIcon", "", &format!("\"{exe}\",0"))?;
         set(r"shell\open\command", "", &format!("\"{exe}\" \"%1\""))
@@ -475,6 +470,7 @@ mod tests {
 
     #[test]
     fn app_protocol() {
+        assert_eq!(parse("ytm-rs-fork://jam/ABC234").as_deref(), Some("ABC234"));
         assert_eq!(parse("ytm-rs://jam/ABC234").as_deref(), Some("ABC234"));
         assert_eq!(parse("ytm-rs://jam/abc234/").as_deref(), Some("ABC234"));
         assert_eq!(parse("YTM-RS://JAM/aBc234").as_deref(), Some("ABC234"));
@@ -614,7 +610,7 @@ mod tests {
             let _ = RegDeleteTreeW(HKEY_CURRENT_USER, &HSTRING::from(key.as_str()));
             let _ = windows::Win32::System::Registry::RegDeleteKeyW(HKEY_CURRENT_USER, &HSTRING::from(key.as_str()));
         }
-        assert_eq!(results.0, "URL:ytm-rs Protocol");
+        assert_eq!(results.0, "URL:ytm-rs-fork Protocol");
         assert_eq!(results.1, "");
         assert_eq!(results.2, r#""C:\x\ytm-rs.exe",0"#);
         assert_eq!(results.3, r#""C:\x\ytm-rs.exe" "%1""#);

@@ -9,14 +9,14 @@
 
 use std::path::Path;
 
-const SERVICE: &str = "ytm-rs";
+const SERVICE: &str = "ytm-rs-fork";
 
 /// The credential names for `name`, scoped to the data folder when it isn't the
 /// default one (`YTM_DATA_DIR` dev profiles, tests), so those never share or touch
 /// the real sign-ins.
 fn key(name: &str, data_dir: &Path) -> String {
-    let default = directories::ProjectDirs::from("", "", "ytm-rs").map(|d| d.data_dir().to_path_buf());
-    if default.as_deref() == Some(data_dir) {
+    let default = crate::default_data_dir();
+    if default == data_dir {
         name.to_owned()
     } else {
         format!("{name} ({})", data_dir.display())
@@ -247,14 +247,81 @@ pub fn set(name: &str, data_dir: &Path, secret: &[u8]) -> anyhow::Result<()> {
     backend::set(&key(name, data_dir), data_dir, secret)
 }
 
+pub fn delete_checked(name: &str, data_dir: &Path) -> anyhow::Result<()> {
+    let key = key(name, data_dir);
+    backend::delete(&key, data_dir)?;
+    anyhow::ensure!(backend::get(&key, data_dir)?.is_none(), "credential was not removed");
+    Ok(())
+}
+
 pub fn delete(name: &str, data_dir: &Path) {
-    if let Err(e) = backend::delete(&key(name, data_dir), data_dir) {
-        log::warn!("couldn't delete {name} from the credential store: {e:#}");
+    if delete_checked(name, data_dir).is_err() {
+        log::warn!("couldn't delete {name} from the credential store");
     }
+}
+
+// Keep the expected binary digest apart from the executable, in the profile's
+// credential store. Only record it after the upstream download was verified.
+pub fn remember_binary(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
+    use sha2::{Digest, Sha256};
+    let dir = path.parent().ok_or_else(|| anyhow::anyhow!("missing executable directory"))?;
+    let name = path.file_name().and_then(|n| n.to_str()).ok_or_else(|| anyhow::anyhow!("invalid executable name"))?;
+    let digest = Sha256::digest(bytes);
+    set(&format!("verified-binary:{name}"), dir, &digest)
+}
+
+pub fn verified_binary(path: &Path) -> bool {
+    let Some(dir) = path.parent() else { return false };
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else { return false };
+    let Some(expected) = get(&format!("verified-binary:{name}"), dir) else { return false };
+    binary_matches(path, &expected)
+}
+
+fn binary_matches(path: &Path, expected: &[u8]) -> bool {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    if expected.len() != 32 || !std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_file()) {
+        return false;
+    }
+    let Ok(mut file) = std::fs::File::open(path) else { return false };
+    let mut hasher = Sha256::new();
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        match file.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(n) => hasher.update(&buffer[..n]),
+            Err(_) => return false,
+        }
+    }
+    &hasher.finalize()[..] == expected
+}
+
+#[cfg(test)]
+#[test]
+fn binary_integrity_rejects_changed_or_missing_files() {
+    use sha2::{Digest, Sha256};
+    let path = std::env::temp_dir().join(format!("ytm-rs-fork-integrity-{}", uuid::Uuid::new_v4()));
+    let hash = Sha256::digest(b"fixture");
+    assert!(!binary_matches(&path, &hash));
+    std::fs::write(&path, b"fixture").unwrap();
+    assert!(binary_matches(&path, &hash));
+    assert!(!binary_matches(&path, b""));
+    std::fs::write(&path, b"modified").unwrap();
+    assert!(!binary_matches(&path, &hash));
+    std::fs::remove_file(path).unwrap();
 }
 
 #[cfg(all(test, windows))]
 mod tests {
+    #[test]
+    fn fork_credential_namespace_is_distinct() {
+        assert_eq!(super::SERVICE, "ytm-rs-fork");
+        assert_ne!(super::SERVICE, "ytm-rs");
+        let default = crate::default_data_dir();
+        assert_eq!(super::key("google", &default), "google");
+        assert_ne!(super::key("google", &default.join("another-profile")), "google");
+    }
+
     #[test]
     fn round_trip_across_chunks() {
         let key = &format!("ytm-rs vault test {}", std::process::id());

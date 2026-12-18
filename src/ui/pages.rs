@@ -1144,6 +1144,7 @@ fn collection(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
         placeholder(app, ui, now, 1, 232.0);
         return;
     }
+    super::local_library::import_button(app, ui, id, None);
     let rows = Rows::new(app, now);
     let downloaded = all_downloaded(app, id);
     let run = app.download_runs.iter().find(|r| r.key == id).map(|r| (r.done, r.total, r.cancelled));
@@ -1600,6 +1601,10 @@ fn library(app: &mut App, ui: &mut Ui, tab: LibTab, now: f64) {
         }
     });
     ui.add_space(12.0);
+    // Local copies remain available after logout; the account's library below does not.
+    if tab == LibTab::Playlists {
+        super::local_library::panel(app, ui);
+    }
     // Downloads are on this computer; the rest is the account's.
     if !app.logged_in && tab != LibTab::Downloads {
         ui.add_space(10.0);
@@ -1609,6 +1614,14 @@ fn library(app: &mut App, ui: &mut Ui, tab: LibTab, now: f64) {
             app.start_sign_in(ui.ctx());
         }
         return;
+    }
+    if matches!(tab, LibTab::Songs | LibTab::Saved) {
+        let (id, title) = if tab == LibTab::Songs {
+            (super::LIKED_MUSIC, "Liked Songs")
+        } else {
+            (super::LIBRARY_SONGS, "Saved Songs")
+        };
+        super::local_library::import_button(app, ui, id, Some(title));
     }
     // `pinned`: on Library › Playlists, where playlists are pinned.
     let grid = |ui: &mut Ui, cards: &[Card], order: &[usize], pinned: Option<&[String]>, acts: &mut Vec<Action>| {

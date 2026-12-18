@@ -123,20 +123,19 @@ impl Api {
     /// save, so an older copy can't be saved over it. False when it couldn't be saved.
     pub fn sign_in(&self, s: Session) -> bool {
         let mut slot = self.account.write().unwrap();
-        let saved = self.file.parent().is_some_and(|dir| s.save(dir));
-        *slot = Some(Arc::new(s));
+        let saved = self.file.parent().is_some_and(|dir| s.save_for_login(dir));
+        *slot = saved.then(|| Arc::new(s));
         self.epoch.fetch_add(1, Relaxed);
         saved
     }
 
     /// Sign out: forget the session, saved copy included, under its lock.
-    pub fn sign_out(&self) {
+    pub fn sign_out(&self) -> anyhow::Result<()> {
         let mut slot = self.account.write().unwrap();
-        if let Some(dir) = self.file.parent() {
-            Session::remove(dir);
-        }
         *slot = None;
         self.epoch.fetch_add(1, Relaxed);
+        let dir = self.file.parent().ok_or_else(|| anyhow::anyhow!("missing session directory"))?;
+        Session::remove(dir)
     }
 
     /// Whether a signed-in request came back signed out since the last call: Google
@@ -156,7 +155,7 @@ impl Api {
             return Ok(());
         }
         self.take_in_replaced();
-        let account = self.account().unwrap_or(account);
+        let Some(account) = self.account().filter(|current| current.same_login(&account)) else { return Ok(()) };
         let set = account.rotate(&crate::proxy::http()).await?;
         self.rotated_at.store(now, Relaxed);
         self.keep(&account, set.iter().map(String::as_str));
@@ -413,7 +412,8 @@ impl Api {
             let c = self.account().filter(|c| c.same_login(a))?;
             Some(if c.channel() == a.channel() { c } else { Arc::new(c.on_channel(a.channel().map(str::to_owned))) })
         });
-        let account = current.as_deref().or(account);
+        anyhow::ensure!(account.is_none() || current.is_some(), "session changed before request");
+        let account = current.as_deref();
         // Signed in, the account's own visitor ID, as the site sends.
         if let Some(v) = account.and_then(|a| a.visitor_data.clone()) {
             web.visitor_data = v;
@@ -458,7 +458,7 @@ impl Api {
             Some(a) => a.sign(req, ORIGIN)?,
             None => req.header("Cookie", CONSENT),
         };
-        let resp = req.json(&payload).send().await?;
+        let resp = req.json(&payload).send().await.map_err(reqwest::Error::without_url)?;
         if let Some(a) = account {
             self.keep(a, resp.headers().get_all("set-cookie").iter().filter_map(|c| c.to_str().ok()));
         }
@@ -504,7 +504,7 @@ impl Api {
             .header("X-YouTube-Client-Name", "1")
             .header("X-YouTube-Client-Version", VERSION)
             .timeout(Duration::from_secs(15));
-        let resp = account.sign(req, YOUTUBE)?.json(&body).send().await?;
+        let resp = account.sign(req, YOUTUBE)?.json(&body).send().await.map_err(reqwest::Error::without_url)?;
         self.keep(&account, resp.headers().get_all("set-cookie").iter().filter_map(|c| c.to_str().ok()));
         let status = resp.status();
         let text = resp.text().await?;
@@ -526,26 +526,28 @@ impl Api {
             .header("X-Origin", ORIGIN)
             .header("Referer", ORIGIN)
             .timeout(Duration::from_secs(15));
-        let resp = account.sign(req, ORIGIN)?.send().await?;
+        let resp = account.sign(req, ORIGIN)?.send().await.map_err(reqwest::Error::without_url)?;
         self.keep(&account, resp.headers().get_all("set-cookie").iter().filter_map(|c| c.to_str().ok()));
-        resp.error_for_status()?;
+        resp.error_for_status().map_err(reqwest::Error::without_url)?;
         Ok(())
     }
 
     /// Check a signed-in cookie with YouTube and read which account/channel it is for.
     pub async fn session_from_cookie(&self, cookie: &str) -> anyhow::Result<Session> {
+        let mut cookie_header = reqwest::header::HeaderValue::from_str(cookie).map_err(|_| anyhow::anyhow!("invalid session header"))?;
+        cookie_header.set_sensitive(true);
         let resp = crate::proxy::http()
             .get("https://www.youtube.com/results?search_query=")
             .header("User-Agent", webmusic::UA)
-            .header("Cookie", cookie)
+            .header("Cookie", cookie_header)
             .timeout(Duration::from_secs(15))
             .send()
-            .await?;
+            .await.map_err(reqwest::Error::without_url)?;
         // Checking the current session: keep what Google replaced while answering.
         if let Some(a) = self.account().filter(|a| a.cookie == cookie) {
             self.keep(&a, resp.headers().get_all("set-cookie").iter().filter_map(|c| c.to_str().ok()));
         }
-        let html = resp.error_for_status()?.text().await?;
+        let html = resp.error_for_status().map_err(reqwest::Error::without_url)?.text().await.map_err(reqwest::Error::without_url)?;
         anyhow::ensure!(html.contains("\"USER_SESSION_ID\":\""), NotSignedIn);
         // `datasyncId` is "<page>||<user>" for a brand channel and "<user>||" for the
         // account's own channel; requests for a brand channel name it in X-Goog-PageId.
@@ -582,19 +584,27 @@ pub fn logged_out(v: &Value) -> bool {
         .any(|p| p["key"] == "logged_in" && p["value"] == "0")
 }
 
-#[derive(Debug)]
 pub struct ApiError {
     pub status: u16,
+    // Used only for internal error classification, never formatted into diagnostics.
     pub msg: String,
+}
+
+impl std::fmt::Debug for ApiError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ApiError").field("status", &self.status).finish()
+    }
 }
 
 impl std::fmt::Display for ApiError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match (self.status, self.msg.is_empty()) {
-            (401, _) => f.write_str(crate::tr!("backend-signed-out")),
-            // A string, so it isn't written as a number of the language (with separators).
-            (_, true) => f.write_str(&crate::tr!("backend-http-status", status = self.status.to_string())),
-            (_, false) => f.write_str(&crate::tr!("backend-http-status-message", status = self.status.to_string(), message = self.msg.as_str())),
+        if self.status == 401 {
+            f.write_str(crate::tr!("backend-signed-out"))
+        } else if self.status == 403 && self.msg.to_ascii_lowercase().contains("permission") {
+            // A fixed, non-sensitive classification, never the remote message.
+            f.write_str(&crate::tr!("backend-http-status-message", status = self.status.to_string(), message = "Permission denied"))
+        } else {
+            f.write_str(&crate::tr!("backend-http-status", status = self.status.to_string()))
         }
     }
 }
@@ -703,6 +713,16 @@ fn utc_offset_minutes() -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn api_errors_do_not_format_response_secrets() {
+        let error = ApiError { status: 403, msg: "synthetic-secret-test".into() };
+        assert!(!format!("{error}").contains("synthetic-secret-test"));
+        assert!(!format!("{error:?}").contains("synthetic-secret-test"));
+        let permission = ApiError { status: 403, msg: "permission denied: synthetic-secret-test".into() };
+        assert!(!format!("{permission}").contains("synthetic-secret-test"));
+        assert!(!format!("{permission:?}").contains("synthetic-secret-test"));
+    }
 
     #[test]
     fn session_refusals() {

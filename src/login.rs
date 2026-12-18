@@ -87,6 +87,11 @@ pub fn spawn(site: Site, profile_dir: PathBuf, done: impl FnOnce(Outcome) + Send
             let res = std::env::current_exe().and_then(|exe| {
                 let mut cmd = std::process::Command::new(exe);
                 crate::proxy::pass_to(&mut cmd);
+                // Environment overrides must not turn the sign-in WebView into a
+                // debugging target or select an alternate browser executable/profile.
+                for key in ["WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", "WEBVIEW2_BROWSER_EXECUTABLE_FOLDER", "WEBVIEW2_USER_DATA_FOLDER", "WEBVIEW2_RELEASE_CHANNEL_PREFERENCE", "WEBVIEW2_CHANNEL_SEARCH_KIND", "WEBVIEW2_RELEASE_CHANNELS", "WEBVIEW2_PIPE_FOR_SCRIPT_DEBUGGER", "WEBVIEW2_WAIT_FOR_SCRIPT_DEBUGGER", "SSLKEYLOGFILE"] {
+                    cmd.env_remove(key);
+                }
                 webkit_env(&mut cmd);
                 cmd.arg(site.flag())
                     .arg(&profile_dir)
@@ -102,8 +107,8 @@ pub fn spawn(site: Site, profile_dir: PathBuf, done: impl FnOnce(Outcome) + Send
                     let line = text.lines().last().unwrap_or_default();
                     if let Some(c) = line.strip_prefix("cookie ") {
                         Outcome::Cookie(c.to_owned())
-                    } else if let Some(e) = line.strip_prefix("failed ") {
-                        Outcome::Failed(e.to_owned())
+                    } else if line.starts_with("failed ") {
+                        Outcome::Failed("sign-in window failed (diagnostics redacted)".to_owned())
                     } else if line == "cancelled" {
                         Outcome::Cancelled
                     } else {
@@ -175,15 +180,16 @@ fn domain_matches(host: &str, domain: &str) -> bool {
 /// Delete the webview profile so the next sign-in starts fresh (on sign-out, and after
 /// signing in). The browser processes can hold its files for a moment after the
 /// window closes, so it tries again for a few seconds; blocks meanwhile.
-pub fn forget(profile_dir: &std::path::Path) {
+pub fn forget(profile_dir: &std::path::Path) -> bool {
     for tries in 1..=10 {
         match std::fs::remove_dir_all(profile_dir) {
-            Ok(()) => return,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
-            Err(e) if tries == 10 => log::warn!("couldn't delete the sign-in window's profile {}: {e}", profile_dir.display()),
+            Ok(()) => return true,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return true,
+            Err(_) if tries == 10 => log::warn!("couldn't delete the sign-in window's profile"),
             Err(_) => std::thread::sleep(std::time::Duration::from_millis(500)),
         }
     }
+    false
 }
 
 /// WKWebView has no profile folder (wry ignores the context's on macOS), so each
@@ -207,6 +213,19 @@ fn store_id(profile_dir: &std::path::Path) -> [u8; 16] {
     id
 }
 
+/// Restrict top-level sign-in navigation to HTTPS service origins.
+fn allowed_login_url(site: Site, raw: &str) -> bool {
+    let Ok(url) = url::Url::parse(raw) else { return false };
+    if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some()
+        || url.port_or_known_default() != Some(443) {
+        return false;
+    }
+    match site {
+        Site::Google => matches!(url.host_str(), Some("accounts.google.com" | "music.youtube.com" | "www.youtube.com" | "youtube.com" | "myaccount.google.com")),
+        Site::Spotify => matches!(url.host_str(), Some("accounts.spotify.com" | "open.spotify.com")),
+    }
+}
+
 fn run(site: Site, profile_dir: PathBuf) -> anyhow::Result<Outcome> {
     let mut event_loop = EventLoopBuilder::<()>::with_user_event().build();
 
@@ -228,12 +247,10 @@ fn run(site: Site, profile_dir: PathBuf) -> anyhow::Result<Outcome> {
         // site. Say it's Safari, which is the engine it is.
         builder.with_data_store_identifier(store).with_user_agent(SAFARI_UA)
     };
-    // Google binds a sign-in from a browser that offers device-bound sessions to a key
-    // only that browser holds (`__Secure-1PSIDRTS`, renewed every 10 minutes), so the
-    // copy the app takes stops working after some hours. Without them Google signs in
-    // the way it does Firefox and Safari, and the copy lasts.
+    // Keep browser session protections enabled, even if copied sessions expire.
     let webview = build_in(
-        crate::proxy::webview(builder, matches!(site, Site::Google))
+        crate::proxy::webview(builder, false)
+            .with_navigation_handler(move |url| allowed_login_url(site, &url))
             .with_url(site.start())
             .with_on_page_load_handler(move |ev, url| {
                 if matches!(ev, PageLoadEvent::Finished) && url.starts_with(site.home()) {
@@ -274,7 +291,18 @@ fn run(site: Site, profile_dir: PathBuf) -> anyhow::Result<Outcome> {
 
 #[cfg(test)]
 mod tests {
-    use super::domain_matches;
+    use super::{domain_matches, allowed_login_url, Site};
+
+    #[test]
+    fn login_navigation_rejects_untrusted_origins() {
+        assert!(allowed_login_url(Site::Google, "https://accounts.google.com/ServiceLogin"));
+        assert!(allowed_login_url(Site::Google, "https://music.youtube.com/"));
+        for url in ["http://accounts.google.com/", "https://accounts.google.com.evil.example/", "https://evil.example/", "https://accounts.google.com:444/", "https://accounts.google.com@evil.example/", "file:///tmp/login"] {
+            assert!(!allowed_login_url(Site::Google, url));
+        }
+        assert!(allowed_login_url(Site::Spotify, "https://accounts.spotify.com/"));
+        assert!(!allowed_login_url(Site::Spotify, "https://accounts.google.com/"));
+    }
 
     #[test]
     fn parent_domain_cookies_go_to_subdomains() {

@@ -276,11 +276,16 @@ impl Queue {
     pub fn upcoming(&self) -> Option<&Track> {
         let i = self.index?;
         let entry = match self.repeat {
-            Repeat::One => None,
-            Repeat::All => self.entries.get(i + 1).or(self.entries.first()),
-            Repeat::Off => self.entries.get(i + 1),
+            // Repeat One normally replays the current song. If that song was
+            // left to finish when explicit tracks were hidden, playback advances
+            // instead (see App::repeats_one), so prepare its clean successor.
+            Repeat::One if !(self.hide_explicit && self.current().is_some_and(|t| t.explicit)) => None,
+            Repeat::All => self.entries.get(i + 1).or_else(|| if self.fill.is_none() { self.entries.first() } else { None }),
+            Repeat::One | Repeat::Off => self.entries.get(i + 1),
         };
-        entry.map(|e| &e.track)
+        // The currently playing explicit track can remain in the queue until it
+        // finishes. Repeat All must not prefetch it when advance would refuse it.
+        entry.map(|e| &e.track).filter(|t| !self.hide_explicit || !t.explicit)
     }
 
     /// A song started: it no longer waits for a playlist's next songs.
@@ -437,6 +442,8 @@ impl Queue {
         let waiting = self.fill.as_ref().is_some_and(|f| f.ran_out);
         (self.entries, self.elsewhere, self.index, self.fill, self.unshuffled) = (s.entries, s.elsewhere, s.index, s.fill, s.unshuffled);
         self.mixed.clear();
+        // Undo must honor the current explicit-content filter, not the saved queue's.
+        self.drop_explicit();
         for (tracks, more) in s.pages {
             let Some(f) = &self.fill else { break };
             let (id, load) = (f.id.clone(), f.load);
@@ -552,9 +559,9 @@ impl Queue {
     /// Radio songs for `seed` join the end, without the seed or songs already queued.
     /// Returns whether the song playing was the last one.
     pub fn add_radio(&mut self, seed: &str, tracks: Vec<Track>) -> bool {
-        let have: std::collections::HashSet<String> = self.entries.iter().map(|e| e.track.id.clone()).collect();
+        let mut have: std::collections::HashSet<String> = self.entries.iter().map(|e| e.track.id.clone()).collect();
         let was_at_end = self.at_end();
-        let added: Vec<Track> = tracks.into_iter().filter(|t| t.id != seed && !have.contains(&t.id) && !(self.hide_explicit && t.explicit)).collect();
+        let added: Vec<Track> = tracks.into_iter().filter(|t| t.id != seed && !(self.hide_explicit && t.explicit) && have.insert(t.id.clone())).collect();
         self.elsewhere.extend(added.iter().map(|t| t.id.clone()));
         self.entries.extend(added.into_iter().map(Entry::from));
         was_at_end
@@ -948,6 +955,55 @@ mod tests {
     }
 
     #[test]
+    fn repeat_one_prefetches_clean_successor_when_current_becomes_hidden() {
+        let mut q = queue(&["a", "b", "c"], 0, Repeat::One);
+        q.entries[0].track.explicit = true;
+        q.entries[1].track.explicit = true;
+        assert!(q.upcoming().is_none());
+        q.hide_explicit = true;
+        q.drop_explicit();
+        assert_eq!(ids(&q), ["a", "c"]);
+        assert_eq!(q.upcoming().unwrap().id, "c");
+        assert!(q.advance());
+        assert_eq!(ids(&q), ["c"]);
+        assert!(q.upcoming().is_none());
+        // With no clean successor, do not wrap or prefetch the explicit song.
+        let mut q = queue(&["a"], 0, Repeat::One);
+        q.entries[0].track.explicit = true;
+        q.hide_explicit = true;
+        q.drop_explicit();
+        assert!(q.upcoming().is_none());
+        assert!(!q.advance());
+        q.fill = filling("PL1", 1);
+        assert!(q.upcoming().is_none());
+        assert!(!q.advance());
+        q.fill_from("PL1", 1, vec![track("b")], false, true).unwrap();
+        assert_eq!(q.upcoming().unwrap().id, "b");
+        assert!(q.advance());
+        assert!(q.upcoming().is_none());
+    }
+
+    #[test]
+    fn upcoming_respects_explicit_filter_when_repeating_all() {
+        let mut q = queue(&["a"], 0, Repeat::All);
+        q.entries[0].track.explicit = true;
+        assert_eq!(q.upcoming().unwrap().id, "a");
+        q.hide_explicit = true;
+        q.drop_explicit();
+        assert_eq!(q.current().unwrap().id, "a");
+        assert!(q.upcoming().is_none());
+        assert!(!q.advance());
+        q.fill = filling("PL1", 1);
+        assert!(q.upcoming().is_none());
+        assert!(!q.advance());
+        q.fill_from("PL1", 1, vec![track("b")], false, true).unwrap();
+        assert_eq!(q.upcoming().unwrap().id, "b");
+        assert!(q.advance());
+        assert_eq!(ids(&q), ["b"]);
+        assert_eq!(q.upcoming().unwrap().id, "b");
+    }
+
+    #[test]
     fn playing_nothing_leaves_the_queue_as_it_was() {
         let mut q = Queue::new(Repeat::Off);
         q.replace(vec![track("a")], 0, filling("PL1", 1));
@@ -994,6 +1050,26 @@ mod tests {
         // "e" still counts as added, not as what the queue was started from.
         q.index = Some(4);
         assert!(q.plays_elsewhere());
+    }
+
+    #[test]
+    fn undo_respects_explicit_filter_enabled_after_the_change() {
+        let mut q = queue(&["a", "b", "c"], 1, Repeat::Off);
+        q.entries[0].track.explicit = true;
+        let saved = q.remove(0).unwrap();
+        q.hide_explicit = true;
+        q.drop_explicit();
+        assert_eq!(q.restore(saved, |_| true), Some(false));
+        assert_eq!((ids(&q), q.index), (vec!["b", "c"], Some(0)));
+
+        let mut q = queue(&["a", "b", "c", "d"], 1, Repeat::Off);
+        q.entries[0].track.explicit = true;
+        q.entries[2].track.explicit = true;
+        let saved = q.clear().unwrap();
+        q.hide_explicit = true;
+        q.drop_explicit();
+        assert_eq!(q.restore(saved, |_| true), Some(false));
+        assert_eq!((ids(&q), q.index), (vec!["b", "d"], Some(0)));
     }
 
     #[test]
@@ -1096,6 +1172,22 @@ mod tests {
     }
 
     #[test]
+    fn radio_deduplicates_each_response_without_changing_existing_entries() {
+        let mut q = queue(&["seed", "a", "a"], 2, Repeat::Off);
+        q.hide_explicit = true;
+        let mut explicit = track("b");
+        explicit.explicit = true;
+        assert!(q.add_radio("seed", vec![
+            track("seed"), track("a"), explicit, track("b"),
+            track("b"), track("c"), track("c"),
+        ]));
+        assert_eq!(ids(&q), ["seed", "a", "a", "b", "c"]);
+        assert_eq!(q.index, Some(2));
+        assert!(!q.add_radio("seed", vec![track("b"), track("d"), track("d")]));
+        assert_eq!(ids(&q), ["seed", "a", "a", "b", "c", "d"]);
+    }
+
+    #[test]
     fn radio_from_the_song_playing_keeps_it() {
         let mut q = queue(&["a", "b", "c"], 1, Repeat::Off);
         q.fill = filling("PL1", 1);
@@ -1143,6 +1235,8 @@ mod tests {
     fn waiting_for_a_playlist_comes_before_repeating_it() {
         let mut q = Queue::new(Repeat::All);
         q.replace(vec![track("a"), track("b")], 1, filling("PL1", 1));
+        // Prefetch must not wrap before playback is allowed to wrap.
+        assert!(q.upcoming().is_none());
         // At the end of what came: it waits rather than starting over.
         assert!(!q.advance());
         assert_eq!(q.index, Some(1));
@@ -1150,6 +1244,7 @@ mod tests {
         let f = q.fill_from("PL1", 1, vec![], false, true).unwrap();
         assert!(f.ran_out && f.was_at_end);
         assert!(q.fill.is_none());
+        assert_eq!(q.upcoming().unwrap().id, "a");
         assert!(q.advance());
         assert_eq!(q.index, Some(0));
     }
