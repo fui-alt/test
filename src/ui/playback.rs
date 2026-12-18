@@ -767,12 +767,18 @@ impl App {
     /// The staged gapless track `generation` began playing seamlessly after the previous song:
     /// advance the queue and refresh UI/media/lyrics without touching the audio player.
     pub(super) fn on_gapless_advanced(&mut self, generation: u64) {
+        // The audio thread publishes wanted_gen before sending this event. A queued
+        // notification from before a user skip must not consume a newer staged track.
+        if self.audio.status.wanted_gen.load(Ordering::Acquire) != generation {
+            return;
+        }
         self.sync_staged();
-        let Some(staged) = self.staged.take().filter(|s| s.generation == generation) else {
+        let Some(staged) = take_staged_generation(&mut self.staged, generation) else {
             // `clear_staged` raced with the audio thread's gate: the engine already switched
             // to `generation` by itself (`wanted_gen == generation`). Catch up as if the
             // previous song had finished so UI and engine stay on the same generation.
             if self.audio.status.wanted_gen.load(Ordering::Relaxed) == generation {
+                self.clear_staged();
                 self.left_at_end();
                 let before = self.generation;
                 if !self.jam.guest() {
@@ -1060,6 +1066,38 @@ impl App {
         // Off can leave the song playing last, so autoplay's songs are wanted now.
         self.top_up();
         self.prefetch_next();
+    }
+}
+
+/// Consume only the decoder that the audio thread actually started. A delayed event
+/// must not remove a different decoder that is still waiting to start.
+fn take_staged_generation(staged: &mut Option<StagedNext>, generation: u64) -> Option<StagedNext> {
+    if staged.as_ref().is_some_and(|s| s.generation == generation) {
+        staged.take()
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod gapless_event_tests {
+    use super::{StagedNext, Track, take_staged_generation};
+
+    #[test]
+    fn stale_gapless_event_does_not_consume_newer_staged_track() {
+        let mut staged = Some(StagedNext {
+            after: 3,
+            generation: 4,
+            repeat_one: false,
+            want_song: false,
+            track: Track { id: "next".into(), ..Default::default() },
+            song: None,
+        });
+        assert!(take_staged_generation(&mut staged, 2).is_none());
+        assert_eq!(staged.as_ref().unwrap().generation, 4);
+        assert_eq!(take_staged_generation(&mut staged, 4).unwrap().track.id, "next");
+        assert!(staged.is_none());
+        assert!(take_staged_generation(&mut staged, 4).is_none());
     }
 }
 
