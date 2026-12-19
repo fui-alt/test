@@ -63,6 +63,11 @@ mod store {
                     }
                 }
                 Err(keyring::Error::NoEntry) if part == 0 => return Ok(None),
+                // Windows writers always append a terminator for exact-size chunks.
+                // A missing continuation must not be returned as a valid partial secret.
+                #[cfg(windows)]
+                Err(keyring::Error::NoEntry) => anyhow::bail!("incomplete credential"),
+                #[cfg(not(windows))]
                 Err(keyring::Error::NoEntry) => break,
                 Err(e) => return Err(e.into()),
             }
@@ -320,6 +325,16 @@ mod tests {
         let default = crate::default_data_dir();
         assert_eq!(super::key("google", &default), "google");
         assert_ne!(super::key("google", &default.join("another-profile")), "google");
+    }
+
+    #[test]
+    fn missing_windows_continuation_is_rejected() {
+        let key = &format!("ytm-rs vault incomplete test {}", uuid::Uuid::new_v4());
+        super::store::set(key, &vec![7u8; 2561]).unwrap();
+        super::store::tests_entry(key, 1).delete_credential().unwrap();
+        let result = super::store::get(key);
+        super::store::delete(key).unwrap();
+        assert!(result.is_err(), "partial credential must not be returned");
     }
 
     #[test]
