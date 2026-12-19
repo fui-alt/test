@@ -709,11 +709,10 @@ impl App {
 
     /// Stage the next track's decoder ahead of the current song's end for gapless handoff.
     pub(super) fn stage_next(&mut self, after: u64) {
-        if after != self.generation || !self.gapless || self.crossfade || self.jam.guest() || !self.audio.status.started(after) {
-            return;
-        }
-        // A-B repeat goes back before the end: no next song to fetch on every pass.
-        if self.ab_stretch().is_some() {
+        if after != self.generation
+            || !gapless_allowed(self.gapless, self.crossfade, self.jam.guest(), self.ab_stretch().is_some())
+            || !self.audio.status.started(after)
+        {
             return;
         }
         let repeat_one = self.repeats_one();
@@ -740,9 +739,7 @@ impl App {
         let Some(staged) = &self.staged else { return };
         let repeat_one = self.repeats_one();
         let expected = self.gapless_next(repeat_one);
-        let matches = self.gapless
-            && !self.crossfade
-            && !self.jam.guest()
+        let matches = gapless_allowed(self.gapless, self.crossfade, self.jam.guest(), self.ab_stretch().is_some())
             && staged.after == self.generation
             && staged.repeat_one == repeat_one
             && expected.is_some_and(|t| t.id == staged.track.id && self.wants_song_version(t) == staged.want_song);
@@ -1069,6 +1066,12 @@ impl App {
     }
 }
 
+/// A-B repeat goes back before the end: don't stage a successor, and invalidate
+/// one already staged when the listener enables a loop.
+fn gapless_allowed(enabled: bool, crossfade: bool, guest: bool, ab_loop: bool) -> bool {
+    enabled && !crossfade && !guest && !ab_loop
+}
+
 /// Consume only the decoder that the audio thread actually started. A delayed event
 /// must not remove a different decoder that is still waiting to start.
 fn take_staged_generation(staged: &mut Option<StagedNext>, generation: u64) -> Option<StagedNext> {
@@ -1086,7 +1089,17 @@ fn shifted(at: Duration, ms: i64) -> Duration {
 
 #[cfg(test)]
 mod gapless_event_tests {
-    use super::{StagedNext, Track, take_staged_generation};
+    use super::{StagedNext, Track, gapless_allowed, take_staged_generation};
+
+    #[test]
+    fn enabling_ab_loop_disallows_gapless_staging_and_handoff() {
+        assert!(gapless_allowed(true, false, false, false));
+        assert!(!gapless_allowed(true, false, false, true));
+        assert!(!gapless_allowed(false, false, false, false));
+        assert!(!gapless_allowed(true, true, false, false));
+        assert!(!gapless_allowed(true, false, true, false));
+        assert!(gapless_allowed(true, false, false, false));
+    }
 
     #[test]
     fn stale_gapless_event_does_not_consume_newer_staged_track() {
