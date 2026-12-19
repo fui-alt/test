@@ -297,7 +297,8 @@ mod unix {
             }
             match super::received(msg) {
                 Some(link) => {
-                    log::info!("link received from another launch: {link:?}");
+                    // Do not persist room invitation codes or listening activity in logs.
+                    log::info!("link received from another launch");
                     push(link);
                     wake();
                 }
@@ -418,7 +419,8 @@ mod win {
             }
             match super::received(&String::from_utf8_lossy(&msg)) {
                 Some(link) => {
-                    log::info!("link received from another launch: {link:?}");
+                    // Do not persist room invitation codes or listening activity in logs.
+                    log::info!("link received from another launch");
                     push(link);
                     wake();
                 }
