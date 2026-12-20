@@ -277,7 +277,7 @@ mod either {
             match super::store::get(key) {
                 Ok(Some(s)) => return Ok(Some(s)),
                 Ok(None) => {}
-                Err(e) => log::debug!("credential store unavailable: {e:#}"),
+                Err(_) => log::debug!("credential store unavailable"),
             }
         }
         super::file::get(key, dir)
@@ -289,7 +289,7 @@ mod either {
             match super::store::set(key, secret) {
                 // Saved in the keyring: drop any copy an earlier run left in a file.
                 Ok(()) => return super::file::delete(key, dir),
-                Err(e) => log::info!("no credential store, keeping {key:?} in a file: {e:#}"),
+                Err(_) => log::info!("no credential store, keeping credential in a file"),
             }
         }
         super::file::set(key, dir, secret)
@@ -298,9 +298,9 @@ mod either {
     pub fn delete(key: &str, dir: &Path) -> anyhow::Result<()> {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         if use_store()
-            && let Err(e) = super::store::delete(key)
+            && super::store::delete(key).is_err()
         {
-            log::debug!("credential store unavailable: {e:#}");
+            log::debug!("credential store unavailable");
         }
         super::file::delete(key, dir)
     }
@@ -327,8 +327,8 @@ mod backend {
 
 /// The secret saved under `name`, if any.
 pub fn get(name: &str, data_dir: &Path) -> Option<Vec<u8>> {
-    backend::get(&key(name, data_dir), data_dir).unwrap_or_else(|e| {
-        log::warn!("couldn't read {name} from the credential store: {e:#}");
+    backend::get(&key(name, data_dir), data_dir).unwrap_or_else(|_| {
+        log::warn!("couldn't read credential from the credential store");
         None
     })
 }
@@ -346,7 +346,7 @@ pub fn delete_checked(name: &str, data_dir: &Path) -> anyhow::Result<()> {
 
 pub fn delete(name: &str, data_dir: &Path) {
     if delete_checked(name, data_dir).is_err() {
-        log::warn!("couldn't delete {name} from the credential store");
+        log::warn!("couldn't delete credential from the credential store");
     }
 }
 
