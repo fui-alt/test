@@ -85,10 +85,95 @@ mod store {
         if (WRITE_CHUNK == CHUNK && secret.len().is_multiple_of(CHUNK)) || secret.is_empty() {
             parts.push(&[]);
         }
-        for (i, part) in parts.iter().enumerate() {
-            entry(key, i)?.set_secret(part)?;
+        #[cfg(windows)]
+        {
+            replace_parts(&parts, |i| {
+                match entry(key, i)?.get_secret() {
+                    Ok(bytes) => Ok(Some(bytes)),
+                    Err(keyring::Error::NoEntry) => Ok(None),
+                    Err(e) => Err(e.into()),
+                }
+            }, |i, value| {
+                let e = entry(key, i)?;
+                match value {
+                    Some(bytes) => Ok(e.set_secret(bytes)?),
+                    None => match e.delete_credential() {
+                        Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+                        Err(err) => Err(err.into()),
+                    },
+                }
+            })
         }
-        delete_from(key, parts.len())
+        #[cfg(not(windows))]
+        {
+            for (i, part) in parts.iter().enumerate() {
+                entry(key, i)?.set_secret(part)?;
+            }
+            delete_from(key, parts.len())
+        }
+    }
+
+
+    // Snapshot all affected entries before changing any of them. Restore even the
+    // failing entry, since a backend may report an error after modifying it.
+    // This handles returned errors, not process termination or power loss.
+    #[cfg(windows)]
+    fn replace_parts(
+        parts: &[&[u8]],
+        mut read: impl FnMut(usize) -> anyhow::Result<Option<Vec<u8>>>,
+        mut write: impl FnMut(usize, Option<&[u8]>) -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        let mut previous = Vec::new();
+        for i in 0.. {
+            let value = read(i)?;
+            let absent = value.is_none();
+            if absent && i >= parts.len() {
+                break;
+            }
+            previous.push(value);
+        }
+        for i in 0..previous.len() {
+            if let Err(error) = write(i, parts.get(i).copied()) {
+                let mut rollback_failed = false;
+                for j in (0..=i).rev() {
+                    if write(j, previous[j].as_deref()).is_err() {
+                        rollback_failed = true;
+                    }
+                }
+                if rollback_failed {
+                    anyhow::bail!("credential write and rollback failed");
+                }
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(all(test, windows))]
+    #[test]
+    fn failed_chunk_write_restores_previous_entries() {
+        use std::cell::{Cell, RefCell};
+        for old in [vec![], vec![vec![1; 2560], vec![2; 2560], vec![3]], vec![vec![4]]] {
+            let new: &[&[u8]] = &[&[5; 2560], &[6]];
+            for fail in 0..old.len().max(new.len()) {
+                let original: std::collections::BTreeMap<usize, Vec<u8>> =
+                    old.iter().cloned().enumerate().collect();
+                let entries = RefCell::new(original.clone());
+                let failed = Cell::new(false);
+                let result = replace_parts(new, |i| Ok(entries.borrow().get(&i).cloned()), |i, value| {
+                    match value {
+                        Some(bytes) => { entries.borrow_mut().insert(i, bytes.to_vec()); }
+                        None => { entries.borrow_mut().remove(&i); }
+                    }
+                    if i == fail && !failed.replace(true) {
+                        anyhow::bail!("injected write failure");
+                    }
+                    Ok(())
+                });
+                assert!(result.is_err());
+                assert_eq!(*entries.borrow(), original);
+            }
+        }
     }
 
     pub fn delete(key: &str) -> anyhow::Result<()> {
