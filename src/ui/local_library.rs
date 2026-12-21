@@ -266,7 +266,8 @@ impl Library {
 
 pub(super) fn import_button(app: &mut App, ui: &mut egui::Ui, id: &str, title: Option<&str>) {
     let Some(opened) = app.lists.get(id) else { return };
-    if !local_import_id(id) || opened.c.is_album || (title.is_none() && opened.c.is_show()) {
+    let supported = if opened.c.is_album { local_album_id(id) } else { local_import_id(id) && (title.is_some() || !opened.c.is_show()) };
+    if !supported {
         return;
     }
     let ready = opened.complete && !app.lists.loading(id) && !app.lists.moving(id)
@@ -290,8 +291,13 @@ pub(super) fn import_button(app: &mut App, ui: &mut egui::Ui, id: &str, title: O
     }
 }
 
-/// Only a song or a regular playlist is accepted. Never resolve arbitrary URLs,
-/// albums, channels, jam links, or automatically generated radio/mix lists here.
+fn local_album_id(id: &str) -> bool {
+    id.starts_with("MPRE") && id.len() > 4 && id.len() <= 128
+        && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+/// Accept songs, regular playlists and explicit album browse IDs. Never resolve
+/// arbitrary URLs, channels, jam links or automatically generated radio/mix lists here.
 fn import_link(text: &str) -> Option<Link> {
     if text.len() > 4096 {
         return None;
@@ -299,6 +305,7 @@ fn import_link(text: &str) -> Option<Link> {
     match crate::link::parse(text)? {
         Link::Song { id, .. } if valid_id(&id) => Some(Link::Song { id, list: None, start: None }),
         Link::Page(Target::Playlist(id)) if id.starts_with("PL") && local_import_id(&id) => Some(Link::Page(Target::Playlist(id))),
+        Link::Page(Target::Album(id)) if local_album_id(&id) => Some(Link::Page(Target::Album(id))),
         _ => None,
     }
 }
@@ -350,13 +357,18 @@ fn begin_import(app: &mut App) {
             app.go(Page::Playlist(id));
             app.toast("Once the playlist loads, choose Import to Local Library");
         }
+        Some(Link::Page(Target::Album(id))) => {
+            app.local_import_url.clear();
+            app.go(Page::Album(id));
+            app.toast("Once the album loads, choose Import to Local Library");
+        }
         Some(link @ Link::Song { .. }) => {
             app.local_import_round = app.local_import_round.wrapping_add(1);
             let round = app.local_import_round;
             app.local_import_pending = Some((round, app.backend.api().epoch()));
             app.backend.request(Req::Link { link, to: LinkUse::LocalImport(round) });
         }
-        _ => app.toast("Enter a YouTube Music song or regular playlist link"),
+        _ => app.toast("Enter a YouTube Music song, regular playlist or album browse link"),
     }
 }
 
@@ -748,7 +760,7 @@ pub(super) fn panel(app: &mut App, ui: &mut egui::Ui) {
         .id_salt("local-library-panel").default_open(true).show(ui, |ui| {
         ui.label("On this device only. Imported music lists stay after sign-out.");
         ui.horizontal(|ui| {
-            ui.add_enabled(app.local_import_pending.is_none(), egui::TextEdit::singleline(&mut app.local_import_url).hint_text("YouTube Music song or playlist URL").char_limit(4096));
+            ui.add_enabled(app.local_import_pending.is_none(), egui::TextEdit::singleline(&mut app.local_import_url).hint_text("YouTube Music song, playlist or album URL").char_limit(4096));
             if app.local_import_pending.is_some() {
                 ui.spinner();
                 cancel = ui.button("Cancel").clicked();
@@ -772,7 +784,7 @@ pub(super) fn panel(app: &mut App, ui: &mut egui::Ui) {
             });
         });
         if library.playlists.is_empty() {
-            ui.label("Open a playlist, Liked Songs or Saved Songs and choose Import to Local Library.");
+            ui.label("Open an album, playlist, Liked Songs or Saved Songs and choose Import to Local Library.");
         }
         let matching: Vec<_> = library.playlists.iter().enumerate().filter(|(_, list)| {
             query.is_empty() || list.title.to_lowercase().contains(&query)
@@ -1043,10 +1055,14 @@ mod tests {
     }
 
     #[test]
-    fn import_links_accept_only_song_and_regular_playlist() {
+    fn import_links_accept_song_regular_playlist_and_explicit_album() {
         assert!(matches!(import_link("https://music.youtube.com/watch?v=abcdefghijk&list=PLabc"), Some(Link::Song { list: None, .. })));
         assert!(matches!(import_link("https://music.youtube.com/playlist?list=PLabc"), Some(Link::Page(Target::Playlist(_)))));
-        for link in ["https://example.invalid/watch?v=abcdefghijk", "https://music.youtube.com/browse/MPREabc", "https://music.youtube.com/playlist?list=RDabc", "https://music.youtube.com/channel/UCabc"] {
+        assert!(matches!(import_link("https://music.youtube.com/browse/MPREabc"), Some(Link::Page(Target::Album(_)))));
+        assert!(local_album_id("MPREb_abc-123"));
+        assert!(!local_album_id("MPRE"));
+        assert!(!local_album_id(&format!("MPRE{}", "a".repeat(125))));
+        for link in ["https://example.invalid/watch?v=abcdefghijk", "https://music.youtube.com/browse/MPRE", "https://music.youtube.com/playlist?list=RDabc", "https://music.youtube.com/channel/UCabc"] {
             assert!(import_link(link).is_none());
         }
     }
