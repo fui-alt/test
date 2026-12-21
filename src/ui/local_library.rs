@@ -8,7 +8,7 @@ use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
 
 use serde::{Deserialize, Serialize};
 
-use crate::backend::{Collection, LinkTo, LinkUse, Req, local_import_id};
+use crate::backend::{Collection, LinkTo, LinkUse, Req, local_album_id, local_import_id};
 use crate::link::Link;
 use crate::model::{Target, Track};
 use super::{Action, App, Page};
@@ -289,11 +289,6 @@ pub(super) fn import_button(app: &mut App, ui: &mut egui::Ui, id: &str, title: O
         Ok(false) => app.toast("This list is already in Local Library"),
         Err(_) => app.toast("Local import failed; the saved library was not changed"),
     }
-}
-
-fn local_album_id(id: &str) -> bool {
-    id.starts_with("MPRE") && id.len() > 4 && id.len() <= 128
-        && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
 }
 
 /// Accept songs, regular playlists and explicit album browse IDs. Never resolve
@@ -588,10 +583,12 @@ fn batch_choices(cards: &[crate::model::Card]) -> Vec<Choice> {
     ];
     let mut seen: HashSet<_> = choices.iter().map(|c| c.id.clone()).collect();
     for card in cards {
-        if let Target::Playlist(id) = &card.target
-            && local_import_id(id)
-            && seen.insert(id.clone())
-        {
+        let id = match &card.target {
+            Target::Playlist(id) if local_import_id(id) => id,
+            Target::Album(id) if local_album_id(id) => id,
+            _ => continue,
+        };
+        if seen.insert(id.clone()) {
             choices.push(Choice { id: id.clone(), title: card.title.clone() });
         }
     }
@@ -633,7 +630,7 @@ pub(super) fn finish_batch_item(app: &mut App, round: u64, found: Result<Box<Col
         return;
     }
     let Some((_, choice)) = app.local_batch.pending.take() else { return };
-    let result = found.ok().filter(|c| c.id == choice.id && !c.is_album)
+    let result = found.ok().filter(|c| c.id == choice.id && c.is_album == local_album_id(&choice.id))
         .and_then(|c| {
             let title = if matches!(choice.id.as_str(), super::LIKED_MUSIC | super::LIBRARY_SONGS) || c.title.trim().is_empty() {
                 &choice.title
@@ -669,22 +666,24 @@ fn batch_panel(app: &mut App, ui: &mut egui::Ui) {
     }
     // Keep cancellation/progress available even when a refresh of the source
     // library is in progress or fails. Do not rebuild the source choices mid-run.
+    let complete = app.library.as_ref().is_some_and(|s| !s.playlists_failed && !s.albums_failed);
     let choices = if app.local_batch.running() {
         None
     } else if let Some(source) = &app.library {
-        if source.playlists_failed {
-            ui.label("Refresh your YouTube Music library before importing.");
-            None
-        } else {
-            Some(batch_choices(&source.playlists))
+        if !complete {
+            ui.label("Some sources did not load. Refresh your library to see all lists and albums.");
         }
+        let playlists = source.playlists.iter().filter(|_| !source.playlists_failed);
+        let albums = source.albums.iter().filter(|_| !source.albums_failed);
+        let cards: Vec<_> = playlists.chain(albums).cloned().collect();
+        Some(batch_choices(&cards))
     } else {
         ui.label("Load your YouTube Music library to import selected lists.");
         None
     };
     let mut start = false;
     let mut cancel = false;
-    ui.collapsing("Import selected YouTube Music lists", |ui| {
+    ui.collapsing("Import selected YouTube Music lists and albums", |ui| {
         ui.label("Copies music metadata to this device. No changes to your account. Copies already saved remain if you cancel.");
         let batch = &mut app.local_batch;
         if batch.running() {
@@ -695,11 +694,14 @@ fn batch_panel(app: &mut App, ui: &mut egui::Ui) {
             }
             cancel = ui.button("Cancel remaining imports").clicked();
         } else {
-            batch.retain_available(choices.as_deref());
+            batch.retain_available(choices.as_deref().filter(|_| complete));
             if let Some(choices) = &choices {
                 ui.horizontal(|ui| {
                     if ui.button("Select all").clicked() {
-                        batch.selected = choices.iter().take(MAX_LISTS).map(|c| c.id.clone()).collect();
+                        for choice in choices {
+                            if batch.selected.len() >= MAX_LISTS { break; }
+                            batch.selected.insert(choice.id.clone());
+                        }
                     }
                     if ui.button("Clear selection").clicked() {
                         batch.selected.clear();
@@ -720,8 +722,9 @@ fn batch_panel(app: &mut App, ui: &mut egui::Ui) {
                         });
                     }
                 });
-                start = ui.add_enabled(!batch.selected.is_empty() && app.local_import_pending.is_none(),
-                    egui::Button::new(format!("Import {} selected (or retry)", batch.selected.len()))).clicked();
+                let available = choices.iter().filter(|c| batch.selected.contains(&c.id)).count();
+                start = ui.add_enabled(available > 0 && app.local_import_pending.is_none(),
+                    egui::Button::new(format!("Import {available} selected (or retry)"))).clicked();
             }
         }
         if batch.total > 0 {
@@ -1001,6 +1004,21 @@ mod tests {
         let choices = batch_choices(&[]);
         assert_eq!(choices.len(), 2);
         assert_ne!(choices[0].id, choices[1].id);
+    }
+
+    #[test]
+    fn batch_choices_include_valid_saved_albums_and_deduplicate() {
+        let card = |target| crate::model::Card { title: "Fixture".into(), subtitle: String::new(), thumbs: Vec::new(), target, round: false, links: Vec::new(), album: None };
+        let choices = batch_choices(&[
+            card(Target::Album("MPREb_abc".into())),
+            card(Target::Album("MPREb_abc".into())),
+            card(Target::Album("MPRE".into())),
+            card(Target::Playlist("PLabc".into())),
+            card(Target::Artist("UCabc".into())),
+        ]);
+        assert_eq!(choices.len(), 4);
+        assert_eq!(choices[2].id, "MPREb_abc");
+        assert_eq!(choices[3].id, "PLabc");
     }
 
     #[test]

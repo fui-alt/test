@@ -3347,7 +3347,13 @@ impl Backend {
     /// A separate bounded read, not a UI collection load. Do not commit partial lists.
     async fn local_playlist(&self, id: &str, epoch: u64, cancel: &AtomicBool) -> anyhow::Result<Collection> {
         let current = || self.api.epoch() == epoch && self.is_logged_in() && !cancel.load(Ordering::Acquire);
-        anyhow::ensure!(local_import_id(id) && current(), "invalid or cancelled local import");
+        anyhow::ensure!((local_import_id(id) || local_album_id(id)) && current(), "invalid or cancelled local import");
+        if local_album_id(id) {
+            let album = ytm::album(&self.api, id).await?;
+            anyhow::ensure!(current() && album.id == id && album.is_album
+                && !album.tracks.is_empty() && album.tracks.len() <= 20_000, "invalid or cancelled album import");
+            return Ok(album);
+        }
         let (mut list, mut token, _) = ytm::playlist_start(&self.api, id, true, None).await?;
         anyhow::ensure!(current() && !list.is_album, "local import no longer current");
         let mut seen = HashSet::new();
@@ -3574,6 +3580,11 @@ mod local_continuation_tests {
         assert!(check_local_page(1, Some("next")).is_ok());
         assert!(check_local_page(1, None).is_ok());
     }
+}
+
+pub(crate) fn local_album_id(id: &str) -> bool {
+    id.starts_with("MPRE") && id.len() > 4 && id.len() <= 128
+        && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
 }
 
 /// Only music playlists and the two explicitly supported account collections.
