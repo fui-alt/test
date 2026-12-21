@@ -576,7 +576,7 @@ impl Batch {
     }
 }
 
-fn batch_choices(cards: &[crate::model::Card]) -> Vec<Choice> {
+fn batch_choices<'a>(cards: impl IntoIterator<Item = &'a crate::model::Card>) -> Vec<Choice> {
     let mut choices = vec![
         Choice { id: super::LIKED_MUSIC.to_owned(), title: "Liked Songs".to_owned() },
         Choice { id: super::LIBRARY_SONGS.to_owned(), title: "Saved Songs".to_owned() },
@@ -675,8 +675,8 @@ fn batch_panel(app: &mut App, ui: &mut egui::Ui) {
         }
         let playlists = source.playlists.iter().filter(|_| !source.playlists_failed);
         let albums = source.albums.iter().filter(|_| !source.albums_failed);
-        let cards: Vec<_> = playlists.chain(albums).cloned().collect();
-        Some(batch_choices(&cards))
+        // Borrow source cards instead of cloning artwork and metadata on every frame.
+        Some(batch_choices(playlists.chain(albums)))
     } else {
         ui.label("Load your YouTube Music library to import selected lists.");
         None
