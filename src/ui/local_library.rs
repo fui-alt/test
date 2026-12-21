@@ -291,8 +291,15 @@ pub(super) fn import_button(app: &mut App, ui: &mut egui::Ui, id: &str, title: O
     }
 }
 
-/// Accept songs, regular playlists and explicit album browse IDs. Never resolve
-/// arbitrary URLs, channels, jam links or automatically generated radio/mix lists here.
+/// Accept songs, regular playlists and explicit album IDs, including shared album
+/// playlist links. Never resolve arbitrary URLs, channels, jam links or radio/mix lists.
+fn shared_album_url(url: &str) -> bool {
+    url.strip_prefix("https://music.youtube.com/playlist?list=OLAK5uy_").is_some_and(|id| {
+        !id.is_empty() && id.len() <= 120
+            && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    })
+}
+
 fn import_link(text: &str) -> Option<Link> {
     if text.len() > 4096 {
         return None;
@@ -301,6 +308,7 @@ fn import_link(text: &str) -> Option<Link> {
         Link::Song { id, .. } if valid_id(&id) => Some(Link::Song { id, list: None, start: None }),
         Link::Page(Target::Playlist(id)) if id.starts_with("PL") && local_import_id(&id) => Some(Link::Page(Target::Playlist(id))),
         Link::Page(Target::Album(id)) if local_album_id(&id) => Some(Link::Page(Target::Album(id))),
+        Link::Resolve(url) if shared_album_url(&url) => Some(Link::Resolve(url)),
         _ => None,
     }
 }
@@ -325,9 +333,18 @@ pub(super) fn finish_song_import(app: &mut App, round: u64, found: Result<LinkTo
     if !take_song_reply(&mut app.local_import_pending, round, epoch, scope_current) {
         return;
     }
-    let Ok(LinkTo::Song(track)) = found else {
-        app.toast("Could not import song");
-        return;
+    let track = match found {
+        Ok(LinkTo::Song(track)) => track,
+        Ok(LinkTo::Page(Target::Album(id))) if local_album_id(&id) => {
+            app.local_import_url.clear();
+            app.go(Page::Album(id));
+            app.toast("Once the album loads, choose Import to Local Library");
+            return;
+        }
+        _ => {
+            app.toast("Could not read song or album metadata");
+            return;
+        }
     };
     let Some(library) = &mut app.local_library else { return };
     match library.import_song(app.backend.data_dir(), &track) {
@@ -357,13 +374,13 @@ fn begin_import(app: &mut App) {
             app.go(Page::Album(id));
             app.toast("Once the album loads, choose Import to Local Library");
         }
-        Some(link @ Link::Song { .. }) => {
+        Some(link @ (Link::Song { .. } | Link::Resolve(_))) => {
             app.local_import_round = app.local_import_round.wrapping_add(1);
             let round = app.local_import_round;
             app.local_import_pending = Some((round, app.backend.api().epoch()));
             app.backend.request(Req::Link { link, to: LinkUse::LocalImport(round) });
         }
-        _ => app.toast("Enter a YouTube Music song, regular playlist or album browse link"),
+        _ => app.toast("Enter a YouTube Music song, regular playlist or album link"),
     }
 }
 
@@ -1077,6 +1094,11 @@ mod tests {
         assert!(matches!(import_link("https://music.youtube.com/watch?v=abcdefghijk&list=PLabc"), Some(Link::Song { list: None, .. })));
         assert!(matches!(import_link("https://music.youtube.com/playlist?list=PLabc"), Some(Link::Page(Target::Playlist(_)))));
         assert!(matches!(import_link("https://music.youtube.com/browse/MPREabc"), Some(Link::Page(Target::Album(_)))));
+        assert!(matches!(import_link("https://music.youtube.com/playlist?list=OLAK5uy_abc&si=fixture"), Some(Link::Resolve(url)) if url == "https://music.youtube.com/playlist?list=OLAK5uy_abc"));
+        assert!(import_link("https://music.youtube.com/playlist?list=OLAK5uy_").is_none());
+        assert!(import_link("https://music.youtube.com/@artist").is_none());
+        assert!(!shared_album_url("https://example.invalid/playlist?list=OLAK5uy_abc"));
+        assert!(!shared_album_url("https://music.youtube.com/playlist?list=OLAK5uy_abc&extra=1"));
         assert!(local_album_id("MPREb_abc-123"));
         assert!(!local_album_id("MPRE"));
         assert!(!local_album_id(&format!("MPRE{}", "a".repeat(125))));
