@@ -4,6 +4,7 @@
 use std::collections::{HashSet, VecDeque};
 use std::io::{Read, Write};
 use std::path::Path;
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
 
 use serde::{Deserialize, Serialize};
@@ -74,17 +75,61 @@ struct Playlist {
     songs: Vec<Song>,
 }
 
+// User-selected file references are kept separate from YouTube IDs. They never
+// become Tracks or enter online playback, search, lyrics or account requests.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct LocalFile {
+    path: String,
+}
+
+impl LocalFile {
+    fn valid_path(path: &Path) -> bool {
+        if !path.is_absolute() || path.to_str().is_none_or(|s| s.len() > 4096 || s.chars().any(char::is_control)) {
+            return false;
+        }
+        #[cfg(windows)]
+        if !matches!(path.components().next(), Some(std::path::Component::Prefix(p))
+            if matches!(p.kind(), std::path::Prefix::Disk(_) | std::path::Prefix::VerbatimDisk(_))) {
+            return false;
+        }
+        path.extension().and_then(|s| s.to_str()).is_some_and(|ext|
+            ["mp3", "m4a", "opus"].iter().any(|allowed| ext.eq_ignore_ascii_case(allowed)))
+    }
+
+    fn from_path(path: &Path) -> Option<Self> {
+        if !Self::valid_path(path) {
+            return None;
+        }
+        let path = path.canonicalize().ok()?;
+        if !Self::valid_path(&path) || !path.metadata().ok().is_some_and(|m| m.is_file() && m.len() > 0) {
+            return None;
+        }
+        Some(Self { path: path.to_str()?.to_owned() })
+    }
+
+    fn name(&self) -> &str {
+        Path::new(&self.path).file_name().and_then(|s| s.to_str()).unwrap_or("Audio file")
+    }
+}
+
+struct FileSelection {
+    files: Vec<LocalFile>,
+    skipped: usize,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct Library {
     version: u32,
     playlists: Vec<Playlist>,
     #[serde(default)]
     songs: Vec<Song>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    files: Vec<LocalFile>,
 }
 
 impl Default for Library {
     fn default() -> Self {
-        Self { version: 1, playlists: Vec::new(), songs: Vec::new() }
+        Self { version: 1, playlists: Vec::new(), songs: Vec::new(), files: Vec::new() }
     }
 }
 
@@ -94,6 +139,7 @@ pub(super) struct Editor {
     active: Option<usize>,
     rename: String,
     add_query: String,
+    file_picker: Option<Receiver<Option<FileSelection>>>,
 }
 
 enum Change {
@@ -104,6 +150,7 @@ enum Change {
     MoveEntry(usize, usize, usize),
     RemoveList(usize),
     RemoveSong(usize),
+    RemoveFile(usize),
 }
 
 fn edit_title(title: &str) -> anyhow::Result<String> {
@@ -158,6 +205,10 @@ impl Library {
             }
             Change::RemoveList(index) => return self.remove(dir, index),
             Change::RemoveSong(index) => return self.remove_song(dir, index),
+            Change::RemoveFile(index) => {
+                anyhow::ensure!(index < next.files.len(), "unknown local file");
+                next.files.remove(index);
+            }
         }
         next.store(dir)?;
         *self = next;
@@ -181,6 +232,9 @@ impl Library {
     fn validate(&self) -> anyhow::Result<()> {
         anyhow::ensure!(self.version == 1 && self.playlists.len() <= MAX_LISTS, "unsupported local library");
         anyhow::ensure!(self.songs.len() <= MAX_TRACKS && self.songs.iter().all(|song| valid_id(&song.id)), "invalid local songs");
+        let mut paths = HashSet::new();
+        anyhow::ensure!(self.files.len() <= MAX_TRACKS && self.files.iter().all(|file|
+            LocalFile::valid_path(Path::new(&file.path)) && paths.insert(&file.path)), "invalid local file references");
         for list in &self.playlists {
             anyhow::ensure!(!list.title.trim().is_empty() && list.songs.len() <= MAX_TRACKS, "invalid local playlist");
             anyhow::ensure!(list.songs.iter().all(|song| valid_id(&song.id)), "invalid local song identifier");
@@ -231,6 +285,20 @@ impl Library {
         next.store(dir)?;
         *self = next;
         Ok(true)
+    }
+
+    // Save selected references as one transaction, without writing to the audio files.
+    fn import_files(&mut self, dir: &Path, files: Vec<LocalFile>) -> anyhow::Result<usize> {
+        let mut next = self.clone();
+        let mut seen: HashSet<_> = next.files.iter().map(|f| f.path.clone()).collect();
+        let before = next.files.len();
+        next.files.extend(files.into_iter().filter(|f| seen.insert(f.path.clone())));
+        let added = next.files.len() - before;
+        if added > 0 {
+            next.store(dir)?;
+            *self = next;
+        }
+        Ok(added)
     }
 
     fn import_song(&mut self, dir: &Path, track: &Track) -> anyhow::Result<bool> {
@@ -764,7 +832,44 @@ fn batch_panel(app: &mut App, ui: &mut egui::Ui) {
     }
 }
 
+fn pick_local_files(editor: &mut Editor, ctx: &egui::Context) {
+    let (tx, rx) = mpsc::channel();
+    editor.file_picker = Some(rx);
+    let ctx = ctx.clone();
+    std::thread::spawn(move || {
+        let selection = rfd::FileDialog::new().set_title("Select local music files")
+            .add_filter("Audio files", &["mp3", "m4a", "opus"]).pick_files().map(|paths| {
+                let total = paths.len();
+                let files: Vec<_> = paths.iter().take(MAX_LISTS).filter_map(|path| LocalFile::from_path(path)).collect();
+                FileSelection { skipped: total - files.len(), files }
+            });
+        let _ = tx.send(selection);
+        ctx.request_repaint();
+    });
+}
+
+fn finish_file_selection(app: &mut App) {
+    let Some(rx) = &app.local_editor.file_picker else { return };
+    match rx.try_recv() {
+        Ok(selection) => {
+            app.local_editor.file_picker = None;
+            if let Some(selection) = selection {
+                let count = selection.files.len();
+                if let Some(library) = &mut app.local_library {
+                    match library.import_files(app.backend.data_dir(), selection.files) {
+                        Ok(added) => app.toast(format!("{added} file references added; {} duplicates or skipped", count - added + selection.skipped)),
+                        Err(_) => app.toast("Could not save file references; library unchanged"),
+                    }
+                }
+            }
+        }
+        Err(TryRecvError::Disconnected) => app.local_editor.file_picker = None,
+        Err(TryRecvError::Empty) => {}
+    }
+}
+
 pub(super) fn panel(app: &mut App, ui: &mut egui::Ui) {
+    finish_file_selection(app);
     if app.local_library.is_some() {
         batch_panel(app, ui);
     }
@@ -797,6 +902,29 @@ pub(super) fn panel(app: &mut App, ui: &mut egui::Ui) {
         });
         ui.add(egui::TextEdit::singleline(&mut app.local_library_search).hint_text("Search local music").char_limit(256));
         let query = app.local_library_search.trim().to_lowercase();
+        egui::CollapsingHeader::new(format!("Local audio files ({})", library.files.len()))
+            .id_salt("local-audio-files").show(ui, |ui| {
+                ui.label("File catalog preview: references only. In-app file playback is not available yet. Removing a reference never deletes the original file.");
+                if ui.add_enabled(app.local_editor.file_picker.is_none(), egui::Button::new("Add audio files")).clicked() {
+                    pick_local_files(&mut app.local_editor, ui.ctx());
+                }
+                if app.local_editor.file_picker.is_some() {
+                    ui.spinner();
+                }
+                let matching: Vec<_> = library.files.iter().enumerate().filter(|(_, file)|
+                    query.is_empty() || file.name().to_lowercase().contains(&query)).collect();
+                let range = page_controls(ui, &query, matching.len(), SONG_PAGE_SIZE, "local-file-pages");
+                for &(index, file) in &matching[range] {
+                    ui.push_id(index, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(file.name());
+                            if ui.button("Remove reference").clicked() {
+                                change = Some(Change::RemoveFile(index));
+                            }
+                        });
+                    });
+                }
+            });
         ui.push_id("individual-songs", |ui| {
             egui::CollapsingHeader::new(format!("Local Songs ({})", library.songs.len()))
                 .id_salt("local-individual-songs").show(ui, |ui| {
@@ -880,6 +1008,26 @@ mod tests {
 
     fn song(id: &str) -> Track {
         Track { id: id.to_owned(), title: "fixture".to_owned(), ..Track::default() }
+    }
+
+    #[test]
+    fn local_file_catalog_keeps_references_separate_and_never_deletes_audio() {
+        let dir = Temp::new();
+        let path = dir.0.join("example.MP3");
+        std::fs::write(&path, b"catalog fixture").unwrap();
+        let file = LocalFile::from_path(&path).unwrap();
+        assert_eq!(file.name(), "example.MP3");
+        let mut lib = Library::default();
+        assert_eq!(lib.import_files(&dir.0, vec![file.clone(), file]).unwrap(), 1);
+        assert!(lib.songs.is_empty() && lib.playlists.is_empty());
+        assert_eq!(Library::load(&dir.0).unwrap(), lib);
+        assert!(LocalFile::from_path(&dir.0.join("missing.mp3")).is_none());
+        let other = dir.0.join("other.exe");
+        std::fs::write(&other, b"fixture").unwrap();
+        assert!(LocalFile::from_path(&other).is_none());
+        assert!(!LocalFile::valid_path(Path::new("relative.mp3")));
+        lib.edit(&dir.0, Change::RemoveFile(0)).unwrap();
+        assert!(path.is_file() && Library::load(&dir.0).unwrap().files.is_empty());
     }
 
     #[test]
