@@ -432,10 +432,18 @@ fn begin_import(app: &mut App) {
     }
     match import_link(&app.local_import_url) {
         Some(Link::Page(Target::Playlist(id))) => {
-            // Reuse the paginated collection page and its explicit copy button.
-            app.local_import_url.clear();
-            app.go(Page::Playlist(id));
-            app.toast("Once the playlist loads, choose Import to Local Library");
+            // Use the authenticated, read-only paginated import as for saved lists.
+            // Ownership is not required; the service decides whether access is allowed.
+            if !batch_current(app) {
+                app.toast("Sign in to import a shared playlist");
+                return;
+            }
+            if app.local_batch.running() || app.local_import_pending.is_some() {
+                return;
+            }
+            app.local_batch.prepare(vec![Choice { id, title: "Shared playlist".to_owned() }], app.backend.api().epoch());
+            advance_batch(app);
+            // Keep the link for retry if the source is unavailable.
         }
         Some(Link::Page(Target::Album(id))) => {
             app.local_import_url.clear();
@@ -695,7 +703,7 @@ fn advance_batch(app: &mut App) {
     }
     let Some(choice) = app.local_batch.queued.pop_front() else {
         app.local_batch.cancel = None;
-        app.toast("Selected library import finished; see summary");
+        app.toast(if app.local_batch.failed > 0 { "Import finished with failures; check sharing permissions, connection and availability" } else { "Library import finished; see summary" });
         return;
     };
     let Some(cancel) = app.local_batch.cancel.clone() else { return };
@@ -883,7 +891,7 @@ pub(super) fn panel(app: &mut App, ui: &mut egui::Ui) {
     let mut cancel = false;
     egui::CollapsingHeader::new(format!("Local Library ({} lists, {} individual songs)", library.playlists.len(), library.songs.len()))
         .id_salt("local-library-panel").default_open(true).show(ui, |ui| {
-        ui.label("On this device only. Imported music lists stay after sign-out.");
+        ui.label("On this device only. Imported music lists stay after sign-out. Paste a shared playlist link from any account you can access.");
         ui.horizontal(|ui| {
             ui.add_enabled(app.local_import_pending.is_none(), egui::TextEdit::singleline(&mut app.local_import_url).hint_text("YouTube Music song, playlist or album URL").char_limit(4096));
             if app.local_import_pending.is_some() {
@@ -1241,6 +1249,8 @@ mod tests {
     fn import_links_accept_song_regular_playlist_and_explicit_album() {
         assert!(matches!(import_link("https://music.youtube.com/watch?v=abcdefghijk&list=PLabc"), Some(Link::Song { list: None, .. })));
         assert!(matches!(import_link("https://music.youtube.com/playlist?list=PLabc"), Some(Link::Page(Target::Playlist(_)))));
+        assert!(matches!(import_link("https://music.youtube.com/playlist?list=PLother_account-123&si=fixture"), Some(Link::Page(Target::Playlist(id))) if id == "PLother_account-123"));
+        assert!(matches!(import_link("https://www.youtube.com/playlist?list=PLother_account-123"), Some(Link::Page(Target::Playlist(id))) if id == "PLother_account-123"));
         assert!(matches!(import_link("https://music.youtube.com/browse/MPREabc"), Some(Link::Page(Target::Album(_)))));
         assert!(matches!(import_link("https://music.youtube.com/playlist?list=OLAK5uy_abc&si=fixture"), Some(Link::Resolve(url)) if url == "https://music.youtube.com/playlist?list=OLAK5uy_abc"));
         assert!(import_link("https://music.youtube.com/playlist?list=OLAK5uy_").is_none());
