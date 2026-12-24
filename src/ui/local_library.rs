@@ -907,7 +907,7 @@ pub(super) fn reset_copy(app: &mut App) {
     app.local_editor.copy_pending = None;
 }
 
-pub(super) fn finish_copy(app: &mut App, round: u64, epoch: u64, id: Option<String>) {
+pub(super) fn finish_copy(app: &mut App, round: u64, epoch: u64, id: Option<String>, complete: bool) {
     if app.local_editor.copy_pending != Some((round, epoch)) {
         return;
     }
@@ -917,7 +917,7 @@ pub(super) fn finish_copy(app: &mut App, round: u64, epoch: u64, id: Option<Stri
     }
     if let Some(id) = id {
         app.request_library();
-        app.toast("Private playlist created; check its song count in YouTube Music");
+        app.toast(if complete { "Private playlist created; check its song count in YouTube Music" } else { "Playlist created, but some additions are unconfirmed. Check this playlist before adding more; do not copy again blindly." });
         app.go(Page::Playlist(id));
     } else {
         app.toast("Playlist creation not confirmed. Check your account before retrying.");
@@ -1014,7 +1014,7 @@ pub(super) fn panel(app: &mut App, ui: &mut egui::Ui) {
                             ui.label(format!("Create a new private playlist in {account_label}. Local copy stays unchanged."));
                             let ids: Vec<_> = list.songs.iter().filter(|s| !app.hide_explicit || !s.explicit).map(|s| s.id.clone()).collect();
                             let valid = crate::backend::valid_local_copy(&list.title, &ids);
-                            ui.label("Supported: 1–100 visible songs; no automatic retries.");
+                            ui.label("Supported: 1–1000 visible songs, in batches of 100. If interrupted, a partial private playlist may remain; no automatic retries.");
                             if ui.add_enabled(valid, egui::Button::new(format!("Confirm copy {} songs", ids.len()))).clicked() {
                                 copy = Some((list.title.clone(), ids));
                                 ui.close();

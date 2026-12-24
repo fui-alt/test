@@ -587,7 +587,7 @@ pub enum Resp {
     /// A subscribe or unsubscribe went through (`ok`), or didn't.
     Subscribed { channel_id: String, on: bool, ok: bool },
     PlaylistCreated { id: String, songs: usize },
-    LocalPlaylistCopied { round: u64, epoch: u64, id: Option<String> },
+    LocalPlaylistCopied { round: u64, epoch: u64, id: Option<String>, complete: bool },
     PlaylistChanged { id: String, change: PlaylistChange },
     /// Songs (`video_ids`) weren't taken out of this playlist, though they've left it here
     /// already.
@@ -1476,7 +1476,7 @@ impl Backend {
             if let Some((round, epoch)) = local_copy
                 && !matches!(resp, Some(Resp::LocalPlaylistCopied { .. }))
             {
-                let _ = this.tx.send(Resp::LocalPlaylistCopied { round, epoch, id: None });
+                let _ = this.tx.send(Resp::LocalPlaylistCopied { round, epoch, id: None, complete: false });
                 this.wake();
             }
             if let Some(round) = local_round
@@ -1890,17 +1890,30 @@ impl Backend {
                     Resp::RatingRemoved { video_id, was_disliked, ok: result.is_ok() }
                 }
                 Req::CopyLocalPlaylist { title, video_ids, epoch, round } => {
-                    let id = async {
-                        let _change = lock_session_epoch(&self.session_change, epoch, || api.epoch()).await?;
+                    let (id, complete) = async {
+                        let Some(_change) = lock_session_epoch(&self.session_change, epoch, || api.epoch()).await else { return (None, false) };
                         if !self.is_logged_in() || !valid_local_copy(&title, &video_ids) {
-                            return None;
+                            return (None, false);
                         }
-                        // One private playlist creation only; no application-level retry.
-                        tokio::time::timeout(std::time::Duration::from_secs(30),
-                            ytm::create_playlist_with(api, &title, &video_ids)).await.ok()?.ok()
-                            .filter(|id| id.starts_with("PL") && local_import_id(id))
+                        let mut chunks = video_ids.chunks(100);
+                        let Some(first) = chunks.next() else { return (None, false) };
+                        let id = tokio::time::timeout(std::time::Duration::from_secs(30),
+                            ytm::create_playlist_with(api, &title, first)).await.ok().and_then(Result::ok)
+                            .filter(|id| id.starts_with("PL") && local_import_id(id));
+                        let Some(id) = id else { return (None, false) };
+                        // Stop on any unconfirmed batch. Never recreate or retry it automatically.
+                        for chunk in chunks {
+                            if api.epoch() != epoch || !self.is_logged_in() || api.limited() {
+                                return (Some(id), false);
+                            }
+                            if !matches!(tokio::time::timeout(std::time::Duration::from_secs(15),
+                                ytm::add_videos(api, &id, chunk, ytm::Duplicates::Add)).await, Ok(Ok(true))) {
+                                return (Some(id), false);
+                            }
+                        }
+                        (Some(id), true)
                     }.await;
-                    Resp::LocalPlaylistCopied { round, epoch, id }
+                    Resp::LocalPlaylistCopied { round, epoch, id, complete }
                 }
                 Req::CreatePlaylist { title, video_ids } => {
                     let id = match video_ids.as_slice() {
@@ -3616,17 +3629,17 @@ pub(crate) fn local_album_id(id: &str) -> bool {
 pub(crate) fn valid_local_copy(title: &str, ids: &[String]) -> bool {
     !title.trim().is_empty() && title.chars().count() <= 256
         && !title.chars().any(|c| c.is_control() || matches!(c, '<' | '>'))
-        && (1..=100).contains(&ids.len())
+        && (1..=1000).contains(&ids.len())
         && ids.iter().all(|id| id.len() == 11 && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')))
 }
 
 #[cfg(test)]
 #[test]
 fn local_copy_rejects_invalid_or_oversized_requests() {
-    let ids = vec!["abcdefghijk".to_owned(); 100];
+    let ids = vec!["abcdefghijk".to_owned(); 1000];
     assert!(valid_local_copy("Music", &ids));
     assert!(!valid_local_copy("Music", &[]));
-    assert!(!valid_local_copy("Music", &vec!["abcdefghijk".to_owned(); 101]));
+    assert!(!valid_local_copy("Music", &vec!["abcdefghijk".to_owned(); 1001]));
     assert!(!valid_local_copy("<>", &ids));
     assert!(!valid_local_copy("Music", &["invalid".to_owned()]));
 }

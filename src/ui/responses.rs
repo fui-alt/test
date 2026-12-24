@@ -634,7 +634,7 @@ impl App {
                 self.on_liked_many(video_ids, failed, like);
                 self.other_half_unliked(others);
             }
-            Resp::LocalPlaylistCopied { round, epoch, id } => super::local_library::finish_copy(self, round, epoch, id),
+            Resp::LocalPlaylistCopied { round, epoch, id, complete } => super::local_library::finish_copy(self, round, epoch, id, complete),
             Resp::PlaylistCreated { id, songs } => {
                 self.request_library();
                 self.toast(match songs {
