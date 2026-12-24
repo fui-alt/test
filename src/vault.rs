@@ -52,9 +52,13 @@ mod store {
 
     pub fn get(key: &str) -> anyhow::Result<Option<Vec<u8>>> {
         let _one = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        read_parts(|part| entry(key, part)?.get_secret())
+    }
+
+    fn read_parts(mut read: impl FnMut(usize) -> keyring::Result<Vec<u8>>) -> anyhow::Result<Option<Vec<u8>>> {
         let mut out = Vec::new();
         for part in 0.. {
-            match entry(key, part)?.get_secret() {
+            match read(part) {
                 Ok(bytes) => {
                     let full = bytes.len() == CHUNK;
                     out.extend(bytes);
@@ -73,6 +77,36 @@ mod store {
             }
         }
         Ok(Some(out))
+    }
+
+    // Keep the intentional deletion and subsequent read in the same critical
+    // section as normal credential operations, even when tests run in parallel.
+    #[cfg(all(test, windows))]
+    pub fn tests_remove_and_read(key: &str) -> anyhow::Result<Option<Vec<u8>>> {
+        let _one = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        entry(key, 1).unwrap().delete_credential().unwrap();
+        read_parts(|part| entry(key, part)?.get_secret())
+    }
+
+    #[cfg(all(test, windows))]
+    #[test]
+    fn chunk_reader_rejects_missing_continuation_without_os_store() {
+        let missing = read_parts(|part| if part == 0 {
+            Ok(vec![7; CHUNK])
+        } else {
+            Err(keyring::Error::NoEntry)
+        });
+        assert!(missing.is_err());
+        assert!(read_parts(|_| Err(keyring::Error::NoEntry)).unwrap().is_none());
+        for last in [Vec::new(), vec![8]] {
+            let expected = [vec![7; CHUNK], last.clone()].concat();
+            let actual = read_parts(|part| match part {
+                0 => Ok(vec![7; CHUNK]),
+                1 => Ok(last.clone()),
+                _ => Err(keyring::Error::NoEntry),
+            }).unwrap();
+            assert_eq!(actual, Some(expected));
+        }
     }
 
     pub fn set(key: &str, secret: &[u8]) -> anyhow::Result<()> {
@@ -416,8 +450,7 @@ mod tests {
     fn missing_windows_continuation_is_rejected() {
         let key = &format!("ytm-rs vault incomplete test {}", uuid::Uuid::new_v4());
         super::store::set(key, &vec![7u8; 2561]).unwrap();
-        super::store::tests_entry(key, 1).delete_credential().unwrap();
-        let result = super::store::get(key);
+        let result = super::store::tests_remove_and_read(key);
         super::store::delete(key).unwrap();
         assert!(result.is_err(), "partial credential must not be returned");
     }
