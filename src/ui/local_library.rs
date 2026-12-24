@@ -425,26 +425,48 @@ pub(super) fn finish_song_import(app: &mut App, round: u64, found: Result<LinkTo
     }
 }
 
+// Multiple links must all identify regular playlists; never silently import just
+// the first link or interpret a song, album, mix or account-relative list as one.
+fn shared_playlist_choices(text: &str) -> Option<Vec<Choice>> {
+    if text.len() > 4096 {
+        return None;
+    }
+    let mut seen = HashSet::new();
+    let mut choices = Vec::new();
+    for word in text.split_whitespace() {
+        let Link::Page(Target::Playlist(id)) = import_link(word)? else { return None };
+        if seen.insert(id.clone()) {
+            choices.push(Choice { id, title: format!("Shared playlist {}", choices.len() + 1) });
+        }
+    }
+    (!choices.is_empty() && choices.len() <= MAX_LISTS).then_some(choices)
+}
+
 fn begin_import(app: &mut App) {
     if !import_scope_current(app) {
         app.toast("Wait for the account change to finish before importing");
         return;
     }
-    match import_link(&app.local_import_url) {
-        Some(Link::Page(Target::Playlist(id))) => {
-            // Use the authenticated, read-only paginated import as for saved lists.
-            // Ownership is not required; the service decides whether access is allowed.
-            if !batch_current(app) {
-                app.toast("Sign in to import a shared playlist");
-                return;
-            }
-            if app.local_batch.running() || app.local_import_pending.is_some() {
-                return;
-            }
-            app.local_batch.prepare(vec![Choice { id, title: "Shared playlist".to_owned() }], app.backend.api().epoch());
-            advance_batch(app);
-            // Keep the link for retry if the source is unavailable.
+    if app.local_batch.running() || app.local_import_pending.is_some() {
+        return;
+    }
+    if let Some(choices) = shared_playlist_choices(&app.local_import_url) {
+        // Ownership is not required; the service decides whether access is allowed.
+        if !batch_current(app) {
+            app.toast("Sign in to import shared playlists");
+            return;
         }
+        app.local_batch.prepare(choices, app.backend.api().epoch());
+        app.local_batch.shared_links = true;
+        advance_batch(app);
+        // Keep the links for retry if a source is unavailable.
+        return;
+    }
+    if app.local_import_url.split_whitespace().count() > 1 {
+        app.toast("For multiple imports, paste only regular playlist links, one per line");
+        return;
+    }
+    match import_link(&app.local_import_url) {
         Some(Link::Page(Target::Album(id))) => {
             app.local_import_url.clear();
             app.go(Page::Album(id));
@@ -627,6 +649,7 @@ pub(super) struct Batch {
     failed: usize,
     unavailable: u64,
     stopped: bool,
+    shared_links: bool,
 }
 
 impl Batch {
@@ -666,6 +689,7 @@ impl Batch {
         self.failed = 0;
         self.unavailable = 0;
         self.stopped = false;
+        self.shared_links = false;
     }
 }
 
@@ -741,7 +765,9 @@ pub(super) fn finish_batch_item(app: &mut App, round: u64, found: Result<Box<Col
                 app.local_batch.duplicates += 1;
             }
             app.local_batch.unavailable = app.local_batch.unavailable.saturating_add(unavailable);
-            app.local_batch.selected.remove(&choice.id);
+            if !app.local_batch.shared_links {
+                app.local_batch.selected.remove(&choice.id);
+            }
         }
         None => app.local_batch.failed += 1,
     }
@@ -825,7 +851,7 @@ fn batch_panel(app: &mut App, ui: &mut egui::Ui) {
                 batch.imported, batch.duplicates, batch.failed, batch.unavailable,
                 if batch.stopped { " · cancelled" } else { "" }));
             if !batch.running() && batch.failed > 0 {
-                ui.label("Failed lists stay selected. You can retry them.");
+                ui.label(if batch.shared_links { "Retry using the original links; already saved lists are not duplicated." } else { "Failed lists stay selected. You can retry them." });
             }
         }
     });
@@ -893,12 +919,12 @@ pub(super) fn panel(app: &mut App, ui: &mut egui::Ui) {
         .id_salt("local-library-panel").default_open(true).show(ui, |ui| {
         ui.label("On this device only. Imported music lists stay after sign-out. Paste a shared playlist link from any account you can access.");
         ui.horizontal(|ui| {
-            ui.add_enabled(app.local_import_pending.is_none(), egui::TextEdit::singleline(&mut app.local_import_url).hint_text("YouTube Music song, playlist or album URL").char_limit(4096));
+            ui.add_enabled(app.local_import_pending.is_none() && !app.local_batch.running(), egui::TextEdit::multiline(&mut app.local_import_url).desired_rows(3).hint_text("One song or album URL, or playlist URLs (one per line)").char_limit(4096));
             if app.local_import_pending.is_some() {
                 ui.spinner();
                 cancel = ui.button("Cancel").clicked();
             } else {
-                import = ui.add_enabled(!app.local_batch.running() && scope_current, egui::Button::new("Import link")).clicked();
+                import = ui.add_enabled(!app.local_batch.running() && scope_current, egui::Button::new("Import links")).clicked();
             }
         });
         ui.horizontal_wrapped(|ui| {
@@ -1263,6 +1289,19 @@ mod tests {
         for link in ["https://example.invalid/watch?v=abcdefghijk", "https://music.youtube.com/browse/MPRE", "https://music.youtube.com/playlist?list=RDabc", "https://music.youtube.com/channel/UCabc"] {
             assert!(import_link(link).is_none());
         }
+    }
+
+    #[test]
+    fn shared_playlist_links_are_validated_and_deduplicated_in_order() {
+        let a = "https://music.youtube.com/playlist?list=PLfirst";
+        let b = "https://www.youtube.com/playlist?list=PLsecond&si=fixture";
+        let choices = shared_playlist_choices(&format!("{a}\n{b}\n{a}")).unwrap();
+        assert_eq!(choices.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), ["PLfirst", "PLsecond"]);
+        for bad in ["https://example.invalid/playlist?list=PLbad", "https://music.youtube.com/playlist?list=LM", "https://music.youtube.com/watch?v=abcdefghijk", "https://music.youtube.com/playlist?list=RDabc"] {
+            assert!(shared_playlist_choices(&format!("{a}\n{bad}")).is_none());
+        }
+        assert!(shared_playlist_choices("").is_none());
+        assert!(shared_playlist_choices(&"x".repeat(4097)).is_none());
     }
 
     #[test]
