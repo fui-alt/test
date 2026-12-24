@@ -140,6 +140,7 @@ pub(super) struct Editor {
     rename: String,
     add_query: String,
     file_picker: Option<Receiver<Option<FileSelection>>>,
+    copy_pending: Option<(u64, u64)>,
 }
 
 enum Change {
@@ -902,6 +903,27 @@ fn finish_file_selection(app: &mut App) {
     }
 }
 
+pub(super) fn reset_copy(app: &mut App) {
+    app.local_editor.copy_pending = None;
+}
+
+pub(super) fn finish_copy(app: &mut App, round: u64, epoch: u64, id: Option<String>) {
+    if app.local_editor.copy_pending != Some((round, epoch)) {
+        return;
+    }
+    reset_copy(app);
+    if app.backend.api().epoch() != epoch || !batch_current(app) {
+        return;
+    }
+    if let Some(id) = id {
+        app.request_library();
+        app.toast("Private playlist created; check its song count in YouTube Music");
+        app.go(Page::Playlist(id));
+    } else {
+        app.toast("Playlist creation not confirmed. Check your account before retrying.");
+    }
+}
+
 pub(super) fn panel(app: &mut App, ui: &mut egui::Ui) {
     finish_file_selection(app);
     if app.local_library.is_some() {
@@ -915,6 +937,9 @@ pub(super) fn panel(app: &mut App, ui: &mut egui::Ui) {
     let mut change = None;
     let mut import = false;
     let mut cancel = false;
+    let mut copy = None;
+    let copy_ready = batch_current(app) && app.local_editor.copy_pending.is_none();
+    let account_label = app.account_name.clone().unwrap_or_else(|| "current signed-in account".to_owned());
     egui::CollapsingHeader::new(format!("Local Library ({} lists, {} individual songs)", library.playlists.len(), library.songs.len()))
         .id_salt("local-library-panel").default_open(true).show(ui, |ui| {
         ui.label("On this device only. Imported music lists stay after sign-out. Paste a shared playlist link from any account you can access.");
@@ -984,6 +1009,18 @@ pub(super) fn panel(app: &mut App, ui: &mut egui::Ui) {
                     edit_panel(ui, library, index, &mut app.local_editor, app.hide_explicit, &mut change);
                     let mode = if app.local_editor.active == Some(index) { RowMode::Playlist(index) } else { RowMode::ReadOnly };
                     song_rows(ui, &list.songs, query, app.hide_explicit, mode, &mut app.actions, &mut change);
+                    ui.add_enabled_ui(copy_ready, |ui| {
+                        ui.menu_button("Copy to YouTube Music", |ui| {
+                            ui.label(format!("Create a new private playlist in {account_label}. Local copy stays unchanged."));
+                            let ids: Vec<_> = list.songs.iter().filter(|s| !app.hide_explicit || !s.explicit).map(|s| s.id.clone()).collect();
+                            let valid = crate::backend::valid_local_copy(&list.title, &ids);
+                            ui.label("Supported: 1–100 visible songs; no automatic retries.");
+                            if ui.add_enabled(valid, egui::Button::new(format!("Confirm copy {} songs", ids.len()))).clicked() {
+                                copy = Some((list.title.clone(), ids));
+                                ui.close();
+                            }
+                        });
+                    });
                     ui.menu_button("Remove local copy", |ui| {
                         if ui.button("Confirm remove local playlist").clicked() {
                             change = Some(Change::RemoveList(index));
@@ -1000,6 +1037,16 @@ pub(super) fn panel(app: &mut App, ui: &mut egui::Ui) {
     }
     if import {
         begin_import(app);
+    }
+    if let Some((title, video_ids)) = copy
+        && batch_current(app) && app.local_editor.copy_pending.is_none()
+    {
+        app.local_import_round = app.local_import_round.wrapping_add(1);
+        let round = app.local_import_round;
+        let epoch = app.backend.api().epoch();
+        app.local_editor.copy_pending = Some((round, epoch));
+        app.backend.request(Req::CopyLocalPlaylist { title, video_ids, epoch, round });
+        app.toast("Creating private playlist");
     }
     if let Some(change) = change {
         let created = matches!(&change, Change::Create(_));

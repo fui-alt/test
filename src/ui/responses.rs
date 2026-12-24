@@ -634,6 +634,7 @@ impl App {
                 self.on_liked_many(video_ids, failed, like);
                 self.other_half_unliked(others);
             }
+            Resp::LocalPlaylistCopied { round, epoch, id } => super::local_library::finish_copy(self, round, epoch, id),
             Resp::PlaylistCreated { id, songs } => {
                 self.request_library();
                 self.toast(match songs {
@@ -1072,6 +1073,7 @@ impl App {
     fn on_logged_in(&mut self, v: bool, now: f64) {
         self.local_import_pending = None;
         self.local_batch.reset();
+        super::local_library::reset_copy(self);
         // An Undo made meanwhile was the last account's: it isn't sent as this one.
         self.undo = None;
         // So is a question about adding to its playlist.

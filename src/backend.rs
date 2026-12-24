@@ -135,6 +135,7 @@ pub enum Req {
     Dislike { video_id: String, skip_generation: Option<u64> },
     RemoveRating { video_id: String, was_disliked: bool },
     CreatePlaylist { title: String, video_ids: Vec<String> },
+    CopyLocalPlaylist { title: String, video_ids: Vec<String>, epoch: u64, round: u64 },
     /// `cover`: its picture changed too.
     EditPlaylist { id: String, title: String, description: String, privacy: Option<String>, cover: Option<CoverChange> },
     /// Save one of your playlist's sort orders to it ([`PlaylistSort::actions`]).
@@ -204,7 +205,7 @@ impl Req {
             Req::Like { .. } | Req::LikeMany { .. } | Req::UnlikeBoth { .. } => crate::tr!("ui-like"),
             Req::Dislike { .. } => crate::tr!("ui-dislike-song"),
             Req::RemoveRating { .. } => crate::tr!("backend-rating"),
-            Req::CreatePlaylist { .. } => crate::tr!("transfer-create-playlist"),
+            Req::CreatePlaylist { .. } | Req::CopyLocalPlaylist { .. } => crate::tr!("transfer-create-playlist"),
             Req::EditPlaylist { .. } => crate::tr!("dialog-edit-playlist"),
             Req::SortPlaylist { .. } => crate::tr!("ui-sort"),
             Req::AddToPlaylist { .. } | Req::PlaylistsWith(_) => crate::tr!("ui-add-playlist"),
@@ -586,6 +587,7 @@ pub enum Resp {
     /// A subscribe or unsubscribe went through (`ok`), or didn't.
     Subscribed { channel_id: String, on: bool, ok: bool },
     PlaylistCreated { id: String, songs: usize },
+    LocalPlaylistCopied { round: u64, epoch: u64, id: Option<String> },
     PlaylistChanged { id: String, change: PlaylistChange },
     /// Songs (`video_ids`) weren't taken out of this playlist, though they've left it here
     /// already.
@@ -1388,6 +1390,10 @@ impl Backend {
             Req::Link { link, to: LinkUse::LocalImport(round) } => Some((link.clone(), *round)),
             _ => None,
         };
+        let local_copy = match &req {
+            Req::CopyLocalPlaylist { round, epoch, .. } => Some((*round, *epoch)),
+            _ => None,
+        };
         let local_round = match &req {
             Req::LocalPlaylist { round, .. } => Some(*round),
             _ => None,
@@ -1465,6 +1471,12 @@ impl Backend {
                 && !matches!(resp, Some(Resp::ArtistReleases { .. }))
             {
                 let _ = this.tx.send(Resp::ArtistReleases { id, asked, shelf, page: None });
+                this.wake();
+            }
+            if let Some((round, epoch)) = local_copy
+                && !matches!(resp, Some(Resp::LocalPlaylistCopied { .. }))
+            {
+                let _ = this.tx.send(Resp::LocalPlaylistCopied { round, epoch, id: None });
                 this.wake();
             }
             if let Some(round) = local_round
@@ -1876,6 +1888,19 @@ impl Backend {
                         log::warn!("removing rating of {video_id}: {e:#}");
                     }
                     Resp::RatingRemoved { video_id, was_disliked, ok: result.is_ok() }
+                }
+                Req::CopyLocalPlaylist { title, video_ids, epoch, round } => {
+                    let id = async {
+                        let _change = lock_session_epoch(&self.session_change, epoch, || api.epoch()).await?;
+                        if !self.is_logged_in() || !valid_local_copy(&title, &video_ids) {
+                            return None;
+                        }
+                        // One private playlist creation only; no application-level retry.
+                        tokio::time::timeout(std::time::Duration::from_secs(30),
+                            ytm::create_playlist_with(api, &title, &video_ids)).await.ok()?.ok()
+                            .filter(|id| id.starts_with("PL") && local_import_id(id))
+                    }.await;
+                    Resp::LocalPlaylistCopied { round, epoch, id }
                 }
                 Req::CreatePlaylist { title, video_ids } => {
                     let id = match video_ids.as_slice() {
@@ -3588,6 +3613,24 @@ pub(crate) fn local_album_id(id: &str) -> bool {
 }
 
 /// Only music playlists and the two explicitly supported account collections.
+pub(crate) fn valid_local_copy(title: &str, ids: &[String]) -> bool {
+    !title.trim().is_empty() && title.chars().count() <= 256
+        && !title.chars().any(|c| c.is_control() || matches!(c, '<' | '>'))
+        && (1..=100).contains(&ids.len())
+        && ids.iter().all(|id| id.len() == 11 && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')))
+}
+
+#[cfg(test)]
+#[test]
+fn local_copy_rejects_invalid_or_oversized_requests() {
+    let ids = vec!["abcdefghijk".to_owned(); 100];
+    assert!(valid_local_copy("Music", &ids));
+    assert!(!valid_local_copy("Music", &[]));
+    assert!(!valid_local_copy("Music", &vec!["abcdefghijk".to_owned(); 101]));
+    assert!(!valid_local_copy("<>", &ids));
+    assert!(!valid_local_copy("Music", &["invalid".to_owned()]));
+}
+
 pub(crate) fn local_import_id(id: &str) -> bool {
     id == "LM" || id == ytm::LIBRARY_SONGS
         || (id.starts_with("PL") && id.len() > 2 && id.len() <= 128
