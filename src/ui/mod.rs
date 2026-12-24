@@ -1913,6 +1913,7 @@ impl eframe::App for App {
         }
         self.sync_look();
         self.pump(ctx, now);
+        local_library::finish_file_selection(self);
         self.sync_sleep();
         self.sync_staged();
         // A sorted playlist that loads again in a while, for its new order.

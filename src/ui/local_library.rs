@@ -104,7 +104,28 @@ impl LocalFile {
         if !Self::valid_path(&path) || !path.metadata().ok().is_some_and(|m| m.is_file() && m.len() > 0) {
             return None;
         }
+        if !Self::probe_audio(&path) {
+            return None;
+        }
         Some(Self { path: path.to_str()?.to_owned() })
+    }
+
+    // Check the actual container, not just its suffix. No tag or artwork reads,
+    // no writes, and no network requests. This is a probe, not a full decode.
+    fn probe_audio(path: &Path) -> bool {
+        use lofty::{config::ParseOptions, file::FileType, probe::Probe};
+        let Some(ext) = path.extension().and_then(|s| s.to_str()) else { return false };
+        let expected = match ext.to_ascii_lowercase().as_str() {
+            "mp3" => FileType::Mpeg,
+            "m4a" => FileType::Mp4,
+            "opus" => FileType::Opus,
+            _ => return false,
+        };
+        let Ok(file) = std::fs::File::open(path) else { return false };
+        let Ok(probe) = Probe::new(std::io::BufReader::new(file))
+            .options(ParseOptions::new().read_tags(false))
+            .guess_file_type() else { return false };
+        probe.file_type() == Some(expected) && probe.read().is_ok()
     }
 
     fn name(&self) -> &str {
@@ -883,7 +904,7 @@ fn pick_local_files(editor: &mut Editor, ctx: &egui::Context) {
     });
 }
 
-fn finish_file_selection(app: &mut App) {
+pub(super) fn finish_file_selection(app: &mut App) {
     let Some(rx) = &app.local_editor.file_picker else { return };
     match rx.try_recv() {
         Ok(selection) => {
@@ -925,7 +946,6 @@ pub(super) fn finish_copy(app: &mut App, round: u64, epoch: u64, id: Option<Stri
 }
 
 pub(super) fn panel(app: &mut App, ui: &mut egui::Ui) {
-    finish_file_selection(app);
     if app.local_library.is_some() {
         batch_panel(app, ui);
     }
@@ -963,7 +983,7 @@ pub(super) fn panel(app: &mut App, ui: &mut egui::Ui) {
         let query = app.local_library_search.trim().to_lowercase();
         egui::CollapsingHeader::new(format!("Local audio files ({})", library.files.len()))
             .id_salt("local-audio-files").show(ui, |ui| {
-                ui.label("File catalog preview: references only. In-app file playback is not available yet. Removing a reference never deletes the original file.");
+                ui.label("File catalog preview: new files are checked for a matching audio format. In-app playback is not available yet. Removing a reference never deletes the original file.");
                 if ui.add_enabled(app.local_editor.file_picker.is_none(), egui::Button::new("Add audio files")).clicked() {
                     pick_local_files(&mut app.local_editor, ui.ctx());
                 }
@@ -1096,7 +1116,10 @@ mod tests {
         let dir = Temp::new();
         let path = dir.0.join("example.MP3");
         std::fs::write(&path, b"catalog fixture").unwrap();
-        let file = LocalFile::from_path(&path).unwrap();
+        // A synthetic non-audio reference exercises storage only. The actual
+        // picker must reject it rather than accepting its extension.
+        assert!(LocalFile::from_path(&path).is_none());
+        let file = LocalFile { path: path.canonicalize().unwrap().to_str().unwrap().to_owned() };
         assert_eq!(file.name(), "example.MP3");
         let mut lib = Library::default();
         assert_eq!(lib.import_files(&dir.0, vec![file.clone(), file]).unwrap(), 1);
