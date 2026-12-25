@@ -54,14 +54,14 @@ impl Tail {
 }
 
 /// The buffer as a Symphonia source: seekable, with its full length known.
-struct Media {
-    reader: StreamReader,
+struct Media<R> {
+    reader: R,
     len: u64,
     pos: u64,
     tail: Arc<Mutex<Tail>>,
 }
 
-impl Read for Media {
+impl<R: Read> Read for Media<R> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         let n = self.reader.read(buf)?;
         if n > 0 {
@@ -75,7 +75,7 @@ impl Read for Media {
     }
 }
 
-impl Seek for Media {
+impl<R: Seek> Seek for Media<R> {
     fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
         let p = self.reader.seek(pos)?;
         self.pos = p;
@@ -83,7 +83,7 @@ impl Seek for Media {
     }
 }
 
-impl MediaSource for Media {
+impl<R: Read + Seek + Send + Sync> MediaSource for Media<R> {
     fn is_seekable(&self) -> bool {
         true
     }
@@ -118,6 +118,21 @@ impl OpusSource {
     /// whole already (a download).
     pub fn new(mut reader: StreamReader, len: u64, duration_ms: u64) -> anyhow::Result<Self> {
         let webm = !reader.block_at(0)?.starts_with(b"OggS");
+        Self::open(reader, len, duration_ms, webm)
+    }
+
+    /// User-selected Ogg Opus, read directly from disk without an HTTP buffer.
+    pub fn from_file(mut file: std::fs::File, duration_ms: u64) -> anyhow::Result<Self> {
+        let len = file.metadata()?.len();
+        let mut magic = [0; 4];
+        file.seek(SeekFrom::Start(0))?;
+        file.read_exact(&mut magic)?;
+        anyhow::ensure!(&magic == b"OggS", "not an Ogg Opus file");
+        file.seek(SeekFrom::Start(0))?;
+        Self::open(file, len, duration_ms, false)
+    }
+
+    fn open<R: Read + Seek + Send + Sync + 'static>(reader: R, len: u64, duration_ms: u64, webm: bool) -> anyhow::Result<Self> {
         let tail = Arc::new(Mutex::new(Tail::new(len)));
         let mss = MediaSourceStream::new(Box::new(Media { reader, len, pos: 0, tail: tail.clone() }), Default::default());
         let format: Box<dyn FormatReader> = match webm {
@@ -488,6 +503,17 @@ mod tests {
         d.try_seek(Duration::from_millis(500)).unwrap();
         let left = d.count() / 2;
         assert!((left as i64 - 24_480).abs() < 960, "a seek lands at 0.5 s: {left} frames left");
+    }
+
+    #[test]
+    fn local_ogg_decoder_matches_buffered_decoder() {
+        let path = std::env::temp_dir().join(format!("ytm-local-opus-{}.opus", uuid::Uuid::new_v4()));
+        let ogg = super::webm_to_ogg(WEBM).unwrap();
+        std::fs::write(&path, &ogg).unwrap();
+        let decoded = crate::stream::local_file_decoder(std::fs::File::open(&path).unwrap(), true, 1_010)
+            .map(|d| d.collect::<Vec<_>>());
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(decoded.unwrap(), decode(ogg));
     }
 
     /// The first `left` samples of a source, keeping its spans as they are.

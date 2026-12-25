@@ -853,6 +853,19 @@ pub fn decoder(shared: Arc<Shared>, seekable: bool) -> anyhow::Result<TrackDecod
     Ok(TrackDecoder::Aac(Mp4Trim::new(dec, elst)))
 }
 
+/// Open an already validated local audio file without making a media request.
+pub fn local_file_decoder(mut file: std::fs::File, opus: bool, duration_ms: u64) -> anyhow::Result<TrackDecoder> {
+    let metadata = file.metadata()?;
+    anyhow::ensure!(metadata.is_file() && metadata.len() > 0, "not a nonempty audio file");
+    file.seek(SeekFrom::Start(0))?;
+    if opus {
+        return Ok(TrackDecoder::Opus(Box::new(crate::opus::OpusSource::from_file(file, duration_ms)?)));
+    }
+    let decoder = rodio::Decoder::builder().with_data(io::BufReader::new(file))
+        .with_byte_len(metadata.len()).with_seekable(true).build()?;
+    Ok(TrackDecoder::Local(Box::new(decoder)))
+}
+
 /// Gapless trim points from an MP4 `moov` atom's `elst` edit list.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Mp4Elst {
@@ -1020,6 +1033,8 @@ fn parse_mp4_elst(mut head: &[u8]) -> Option<Mp4Elst> {
 /// A song's decoder: rodio's own (AAC, or a podcast feed's MP3) or Opus.
 pub enum TrackDecoder {
     Aac(Mp4Trim<rodio::Decoder<StreamReader>>),
+    /// MP3 or M4A selected by the user, backed by a disk reader.
+    Local(Box<rodio::Decoder<io::BufReader<std::fs::File>>>),
     /// Boxed: its decoder state is about 11 KB.
     Opus(Box<crate::opus::OpusSource>),
     /// AAC from HLS segments.
@@ -1032,6 +1047,7 @@ impl Iterator for TrackDecoder {
     fn next(&mut self) -> Option<rodio::Sample> {
         match self {
             Self::Aac(d) => d.next(),
+            Self::Local(d) => d.next(),
             Self::Opus(d) => d.next(),
             Self::Hls(d) => d.next(),
         }
@@ -1042,6 +1058,7 @@ impl rodio::Source for TrackDecoder {
     fn current_span_len(&self) -> Option<usize> {
         match self {
             Self::Aac(d) => d.current_span_len(),
+            Self::Local(d) => d.current_span_len(),
             Self::Opus(d) => d.current_span_len(),
             Self::Hls(d) => d.current_span_len(),
         }
@@ -1049,6 +1066,7 @@ impl rodio::Source for TrackDecoder {
     fn channels(&self) -> rodio::ChannelCount {
         match self {
             Self::Aac(d) => d.channels(),
+            Self::Local(d) => d.channels(),
             Self::Opus(d) => d.channels(),
             Self::Hls(d) => d.channels(),
         }
@@ -1056,6 +1074,7 @@ impl rodio::Source for TrackDecoder {
     fn sample_rate(&self) -> rodio::SampleRate {
         match self {
             Self::Aac(d) => d.sample_rate(),
+            Self::Local(d) => d.sample_rate(),
             Self::Opus(d) => d.sample_rate(),
             Self::Hls(d) => d.sample_rate(),
         }
@@ -1063,6 +1082,7 @@ impl rodio::Source for TrackDecoder {
     fn total_duration(&self) -> Option<Duration> {
         match self {
             Self::Aac(d) => d.total_duration(),
+            Self::Local(d) => d.total_duration(),
             Self::Opus(d) => d.total_duration(),
             Self::Hls(d) => d.total_duration(),
         }
@@ -1070,6 +1090,7 @@ impl rodio::Source for TrackDecoder {
     fn try_seek(&mut self, pos: Duration) -> Result<(), rodio::source::SeekError> {
         match self {
             Self::Aac(d) => d.try_seek(pos),
+            Self::Local(d) => d.try_seek(pos),
             Self::Opus(d) => d.try_seek(pos),
             Self::Hls(d) => d.try_seek(pos),
         }

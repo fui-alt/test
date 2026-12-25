@@ -111,9 +111,9 @@ impl LocalFile {
     }
 
     // Check the actual container, not just its suffix. No tag or artwork reads,
-    // no writes, and no network requests. This is a probe, not a full decode.
+    // no writes, and no network requests. Also require at least one decoded sample.
     fn probe_audio(path: &Path) -> bool {
-        use lofty::{config::ParseOptions, file::FileType, probe::Probe};
+        use lofty::{config::ParseOptions, file::{AudioFile, FileType}, probe::Probe};
         let Some(ext) = path.extension().and_then(|s| s.to_str()) else { return false };
         let expected = match ext.to_ascii_lowercase().as_str() {
             "mp3" => FileType::Mpeg,
@@ -121,11 +121,17 @@ impl LocalFile {
             "opus" => FileType::Opus,
             _ => return false,
         };
-        let Ok(file) = std::fs::File::open(path) else { return false };
-        let Ok(probe) = Probe::new(std::io::BufReader::new(file))
+        let Ok(mut file) = std::fs::File::open(path) else { return false };
+        let Ok(probe) = Probe::new(std::io::BufReader::new(&mut file))
             .options(ParseOptions::new().read_tags(false))
             .guess_file_type() else { return false };
-        probe.file_type() == Some(expected) && probe.read().is_ok()
+        if probe.file_type() != Some(expected) {
+            return false;
+        }
+        let Ok(parsed) = probe.read() else { return false };
+        let duration_ms = parsed.properties().duration().as_millis() as u64;
+        crate::stream::local_file_decoder(file, expected == FileType::Opus, duration_ms)
+            .is_ok_and(|mut decoder| decoder.next().is_some())
     }
 
     fn name(&self) -> &str {
