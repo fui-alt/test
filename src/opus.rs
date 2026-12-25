@@ -122,8 +122,7 @@ impl OpusSource {
     }
 
     /// User-selected Ogg Opus, read directly from disk without an HTTP buffer.
-    pub fn from_file(mut file: std::fs::File, duration_ms: u64) -> anyhow::Result<Self> {
-        let len = file.metadata()?.len();
+    pub fn from_local_reader<R: Read + Seek + Send + Sync + 'static>(mut file: R, len: u64, duration_ms: u64) -> anyhow::Result<Self> {
         let mut magic = [0; 4];
         file.seek(SeekFrom::Start(0))?;
         file.read_exact(&mut magic)?;
@@ -510,10 +509,18 @@ mod tests {
         let path = std::env::temp_dir().join(format!("ytm-local-opus-{}.opus", uuid::Uuid::new_v4()));
         let ogg = super::webm_to_ogg(WEBM).unwrap();
         std::fs::write(&path, &ogg).unwrap();
-        let decoded = crate::stream::local_file_decoder(std::fs::File::open(&path).unwrap(), true, 1_010)
-            .map(|d| d.collect::<Vec<_>>());
+        let shared = crate::stream::Shared::from_local_file(std::fs::File::open(&path).unwrap(), true, 1_010).unwrap();
+        assert!(shared.is_local() && shared.bytes().is_none() && !shared.is_complete());
+        let mut first = crate::stream::decoder(shared.clone(), true).unwrap();
+        let mut second = crate::stream::decoder(shared.clone(), true).unwrap();
+        assert_eq!(first.by_ref().take(1000).collect::<Vec<_>>(), second.by_ref().take(1000).collect::<Vec<_>>());
+        second.try_seek(Duration::from_millis(500)).unwrap();
+        let decoded = first.collect::<Vec<_>>();
+        let left = second.count() / 2;
+        drop(shared);
         std::fs::remove_file(&path).unwrap();
-        assert_eq!(decoded.unwrap(), decode(ogg));
+        assert_eq!(decoded, decode(ogg)[1000..]);
+        assert!((left as i64 - 24_480).abs() < 960);
     }
 
     /// The first `left` samples of a source, keeping its spans as they are.

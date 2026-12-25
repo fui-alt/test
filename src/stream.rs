@@ -142,6 +142,8 @@ pub struct Shared {
     pub feed: bool,
     /// HLS: each segment's start (s). Its blocks are the segments.
     pub segments: Option<Arc<[f64]>>,
+    /// An explicitly opened disk file, never an HTTP download or a YouTube ID.
+    local: Option<Arc<Mutex<std::fs::File>>>,
     /// Flips to true once the download task has stopped (complete, failed or cancelled).
     done: tokio::sync::watch::Sender<bool>,
     /// Wakes waiting workers: `limit` lifted, a reader moved or left, or stopped.
@@ -196,6 +198,7 @@ impl Shared {
             opus,
             feed,
             segments,
+            local: None,
             done: tokio::sync::watch::Sender::new(false),
             changed: tokio::sync::Notify::new(),
             failed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -222,8 +225,24 @@ impl Shared {
         shared
     }
 
+    /// A disk-backed source for the audio engine. Keep the opened handle, not a
+    /// path to reopen after a seek; independent readers share only the file handle.
+    pub fn from_local_file(file: std::fs::File, opus: bool, duration_ms: u64) -> anyhow::Result<Arc<Self>> {
+        let metadata = file.metadata()?;
+        anyhow::ensure!(metadata.is_file() && metadata.len() > 0, "not a nonempty audio file");
+        let mut shared = Self::build(0, metadata.len(), false, duration_ms, None, opus, false, None, false);
+        Arc::get_mut(&mut shared).expect("new source").local = Some(Arc::new(Mutex::new(file)));
+        shared.done.send_replace(true);
+        Ok(shared)
+    }
+
+    pub fn is_local(&self) -> bool {
+        self.local.is_some()
+    }
+
     /// The whole file, once every block has arrived (a download nobody's reading).
     pub fn bytes(&self) -> Option<Vec<u8>> {
+        if self.is_local() { return None; }
         let inner = self.inner.lock().unwrap();
         let mut out = Vec::with_capacity(self.total as usize);
         for b in &inner.blocks {
@@ -234,12 +253,13 @@ impl Shared {
 
     /// Every block is in memory: readers never wait and the buffer can be replayed.
     pub fn is_complete(&self) -> bool {
-        self.inner.lock().unwrap().blocks.iter().all(Option::is_some)
+        !self.is_local() && self.inner.lock().unwrap().blocks.iter().all(Option::is_some)
     }
 
     /// How much of the song's start is in memory, unbroken: reading that far won't wait
     /// on the download. (Estimated from its bytes, outside HLS.)
     pub fn head_in_memory(&self) -> Duration {
+        if self.is_local() { return Duration::ZERO; }
         let inner = self.inner.lock().unwrap();
         let n = inner.blocks.iter().take_while(|b| b.is_some()).count();
         let secs = match &self.segments {
@@ -827,6 +847,15 @@ impl Seek for StreamReader {
 /// fragment; seekable ones index every fragment first (i.e. effectively wait for the
 /// download). Opus ones are always seekable: WebM's index is at the start.
 pub fn decoder(shared: Arc<Shared>, seekable: bool) -> anyhow::Result<TrackDecoder> {
+    if let Some(file) = &shared.local {
+        let reader = LocalReader { file: file.clone(), pos: 0, len: shared.total };
+        if shared.opus {
+            return Ok(TrackDecoder::Opus(Box::new(crate::opus::OpusSource::from_local_reader(reader, shared.total, shared.duration_ms)?)));
+        }
+        let d = rodio::Decoder::builder().with_data(io::BufReader::new(reader))
+            .with_byte_len(shared.total).with_seekable(true).build()?;
+        return Ok(TrackDecoder::Local(Box::new(d)));
+    }
     if let Some(starts) = shared.segments.clone() {
         let duration_ms = shared.duration_ms;
         return Ok(TrackDecoder::Hls(Box::new(crate::hls::HlsSource::new(StreamReader::new(shared), starts, duration_ms)?)));
@@ -853,17 +882,41 @@ pub fn decoder(shared: Arc<Shared>, seekable: bool) -> anyhow::Result<TrackDecod
     Ok(TrackDecoder::Aac(Mp4Trim::new(dec, elst)))
 }
 
-/// Open an already validated local audio file without making a media request.
-pub fn local_file_decoder(mut file: std::fs::File, opus: bool, duration_ms: u64) -> anyhow::Result<TrackDecoder> {
-    let metadata = file.metadata()?;
-    anyhow::ensure!(metadata.is_file() && metadata.len() > 0, "not a nonempty audio file");
-    file.seek(SeekFrom::Start(0))?;
-    if opus {
-        return Ok(TrackDecoder::Opus(Box::new(crate::opus::OpusSource::from_file(file, duration_ms)?)));
+/// Each decoder has its own logical cursor, including on Windows where cloned
+/// file handles may share the OS cursor. A read seeks and reads under one lock.
+pub struct LocalReader {
+    file: Arc<Mutex<std::fs::File>>,
+    pos: u64,
+    len: u64,
+}
+
+impl Read for LocalReader {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        let remaining = self.len.saturating_sub(self.pos);
+        let n = out.len().min(usize::try_from(remaining).unwrap_or(usize::MAX));
+        if n == 0 { return Ok(0); }
+        let mut file = self.file.lock().map_err(|_| io::Error::other("local reader unavailable"))?;
+        file.seek(SeekFrom::Start(self.pos))?;
+        let read = file.read(&mut out[..n])?;
+        self.pos += read as u64;
+        Ok(read)
     }
-    let decoder = rodio::Decoder::builder().with_data(io::BufReader::new(file))
-        .with_byte_len(metadata.len()).with_seekable(true).build()?;
-    Ok(TrackDecoder::Local(Box::new(decoder)))
+}
+
+impl Seek for LocalReader {
+    fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+        self.pos = match to {
+            SeekFrom::Start(pos) => Some(pos),
+            SeekFrom::End(delta) => self.len.checked_add_signed(delta),
+            SeekFrom::Current(delta) => self.pos.checked_add_signed(delta),
+        }.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid local seek"))?;
+        Ok(self.pos)
+    }
+}
+
+/// Open an already validated local audio file without making a media request.
+pub fn local_file_decoder(file: std::fs::File, opus: bool, duration_ms: u64) -> anyhow::Result<TrackDecoder> {
+    decoder(Shared::from_local_file(file, opus, duration_ms)?, true)
 }
 
 /// Gapless trim points from an MP4 `moov` atom's `elst` edit list.
@@ -1034,7 +1087,7 @@ fn parse_mp4_elst(mut head: &[u8]) -> Option<Mp4Elst> {
 pub enum TrackDecoder {
     Aac(Mp4Trim<rodio::Decoder<StreamReader>>),
     /// MP3 or M4A selected by the user, backed by a disk reader.
-    Local(Box<rodio::Decoder<io::BufReader<std::fs::File>>>),
+    Local(Box<rodio::Decoder<io::BufReader<LocalReader>>>),
     /// Boxed: its decoder state is about 11 KB.
     Opus(Box<crate::opus::OpusSource>),
     /// AAC from HLS segments.

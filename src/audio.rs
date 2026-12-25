@@ -1940,7 +1940,7 @@ fn run(
                     old.cancel();
                 }
                 current = generation;
-                seekable = !at.is_zero();
+                seekable = s.is_local() || !at.is_zero();
                 // A new slot: a seek still being built for the last song keeps the old one.
                 prepared_seek = start_prepared_seek(&s, seekable);
                 ending_sent = false;
@@ -2497,7 +2497,7 @@ fn run(
             // podcast feed's file: the ads its host puts in make it run longer than YouTube
             // Music's length, so it plays to its real end.
             let crossfade = Duration::from_millis(status.crossfade_ms.load(Ordering::Relaxed) as u64).mul_f32(status.speed());
-            let fades = !crossfade.is_zero() && shared.as_ref().is_some_and(|s| s.error().is_none() && !s.feed);
+            let fades = !crossfade.is_zero() && shared.as_ref().is_some_and(|s| s.error().is_none() && !s.feed && !s.is_local());
             // Where its music ends is looked for a while before, once it's all here: a
             // second decoder then never waits on (or steers) the download. (Long mixes,
             // never kept whole, end as before.)
@@ -2541,7 +2541,7 @@ fn run(
                 && !status.hushed.load(Ordering::Relaxed)
                 && let Some(d) = length
                 && pos + stage_before >= d
-                && shared.as_ref().is_some_and(|s| s.error().is_none() && !s.feed)
+                && shared.as_ref().is_some_and(|s| s.error().is_none() && !s.feed && !s.is_local())
             {
                 prepare_sent = true;
                 let _ = events.send(AudioEvent::PrepareNext { generation: current });
