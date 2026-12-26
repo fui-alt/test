@@ -177,11 +177,12 @@ struct LocalQueue {
     current: LocalFile,
     previous: Vec<LocalFile>,
     remaining: VecDeque<LocalFile>,
+    repeat: super::Repeat,
 }
 
 impl LocalQueue {
     fn new(current: LocalFile) -> Self {
-        Self { current, previous: Vec::new(), remaining: VecDeque::new() }
+        Self { current, previous: Vec::new(), remaining: VecDeque::new(), repeat: super::Repeat::Off }
     }
 
     fn can_add(&self) -> bool {
@@ -201,6 +202,37 @@ impl LocalQueue {
             self.previous.push(old);
         }
         true
+    }
+
+    // Only successful completion can wrap or repeat; an unreadable file must
+    // never cause an automatic infinite retry, even on Repeat One.
+    fn finished(&mut self) -> bool {
+        match self.repeat {
+            super::Repeat::One => true,
+            super::Repeat::All if self.remaining.is_empty() => {
+                if self.previous.is_empty() {
+                    return true;
+                }
+                self.remaining.extend(self.previous.drain(..));
+                self.remaining.push_back(self.current.clone());
+                self.advance(false)
+            }
+            _ => self.advance(true),
+        }
+    }
+
+    fn shuffle_upcoming(&mut self) {
+        // Shuffle only future entries; history and the playing file stay put.
+        // Generate random indices before changing the order, so failure is atomic.
+        let mut swaps = Vec::with_capacity(self.remaining.len().saturating_sub(1));
+        for i in (1..self.remaining.len()).rev() {
+            let mut bytes = [0u8; 8];
+            if getrandom::fill(&mut bytes).is_err() { return; }
+            swaps.push((i, (u64::from_le_bytes(bytes) % (i as u64 + 1)) as usize));
+        }
+        for (i, j) in swaps {
+            self.remaining.swap(i, j);
+        }
     }
 
     fn back(&mut self) -> bool {
@@ -272,8 +304,10 @@ pub(super) fn finish_local(app: &mut App, generation: u64) -> bool {
         if app.sleep == Some(super::Sleep::SongEnd) {
             app.set_sleep(None);
             stop_local(app);
+        } else if app.local_editor.playback.as_mut().is_some_and(|local| local.queue.finished()) {
+            restart_local(app);
         } else {
-            advance_local(app, true);
+            stop_local(app);
         }
         return true;
     }
@@ -1174,6 +1208,8 @@ pub(super) fn panel(app: &mut App, ui: &mut egui::Ui) {
     let mut local_stop = false;
     let mut local_next = false;
     let mut local_prev = false;
+    let mut local_repeat = None;
+    let mut local_shuffle = false;
     let mut local_add = None;
     let mut local_toggle = false;
     let mut local_seek = None;
@@ -1218,6 +1254,15 @@ pub(super) fn panel(app: &mut App, ui: &mut egui::Ui) {
                         local_prev = ui.add_enabled(local.opening.is_none() || !local.queue.previous.is_empty(), egui::Button::new("Previous")).clicked();
                         local_next = ui.add_enabled(!local.queue.remaining.is_empty(), egui::Button::new("Next")).clicked();
                         ui.label(format!("{} queued", local.queue.remaining.len()));
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        let (label, next) = match local.queue.repeat {
+                            super::Repeat::Off => ("Repeat: Off", super::Repeat::All),
+                            super::Repeat::All => ("Repeat: All", super::Repeat::One),
+                            super::Repeat::One => ("Repeat: One", super::Repeat::Off),
+                        };
+                        if ui.button(label).clicked() { local_repeat = Some(next); }
+                        local_shuffle = ui.add_enabled(local.queue.remaining.len() > 1, egui::Button::new("Shuffle upcoming")).clicked();
                     });
                     if local.opening.is_none()
                         && let Some(duration) = app.audio.status.duration()
@@ -1309,6 +1354,10 @@ pub(super) fn panel(app: &mut App, ui: &mut egui::Ui) {
     {
         local.queue.add(file);
     }
+    if let Some(local) = &mut app.local_editor.playback {
+        if let Some(repeat) = local_repeat { local.queue.repeat = repeat; }
+        if local_shuffle { local.queue.shuffle_upcoming(); }
+    }
     if local_toggle { toggle_local(app); }
     if let Some(at) = local_seek { app.audio.send(crate::audio::AudioCmd::Seek(at)); }
     if let Some(file) = local_start { begin_local(app, file, ui.ctx()); }
@@ -1388,6 +1437,37 @@ mod tests {
         assert!(queue.advance(true));
         assert_eq!(queue.current, file("c.mp3"));
         assert!(!queue.advance(true));
+    }
+
+    #[test]
+    fn local_repeat_all_preserves_cycle_and_repeat_one_keeps_queue() {
+        let file = |name: &str| LocalFile { path: name.to_owned() };
+        let mut q = LocalQueue::new(file("a.mp3"));
+        q.add(file("b.mp3"));
+        q.add(file("c.mp3"));
+        q.repeat = super::super::Repeat::All;
+        for expected in ["b.mp3", "c.mp3", "a.mp3", "b.mp3", "c.mp3"] {
+            assert!(q.finished());
+            assert_eq!(q.current, file(expected));
+        }
+        q.repeat = super::super::Repeat::One;
+        assert!(q.finished());
+        assert_eq!(q.current, file("c.mp3"));
+        // Opening failure uses advance(false), not finished().
+        assert!(!q.advance(false));
+    }
+
+    #[test]
+    fn local_shuffle_preserves_entries_and_current() {
+        let file = |name: &str| LocalFile { path: name.to_owned() };
+        let mut q = LocalQueue::new(file("current.mp3"));
+        for name in ["a.mp3", "b.mp3", "a.mp3", "c.mp3"] { q.add(file(name)); }
+        q.shuffle_upcoming();
+        let mut names: Vec<_> = q.remaining.iter().map(|f| f.path.as_str()).collect();
+        names.sort_unstable();
+        assert_eq!(names, ["a.mp3", "a.mp3", "b.mp3", "c.mp3"]);
+        assert_eq!(q.current, file("current.mp3"));
+        assert!(q.previous.is_empty());
     }
 
     #[test]
