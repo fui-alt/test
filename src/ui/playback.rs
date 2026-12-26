@@ -1008,6 +1008,7 @@ impl App {
     }
 
     pub(super) fn prev(&mut self) {
+        if super::local_library::prev_local(self) { return; }
         if self.jam.guest() {
             return jam::request(self, crate::jam::Cmd::Prev);
         }
