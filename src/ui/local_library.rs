@@ -1087,6 +1087,8 @@ pub(super) fn panel(app: &mut App, ui: &mut egui::Ui) {
     let mut local_toggle = false;
     let mut local_seek = None;
     let can_play_local = local_allowed(app);
+    // Snapshot playback status before the UI mutably borrows editor fields.
+    let playing_local = app.playing();
     let copy_ready = batch_current(app) && app.local_editor.copy_pending.is_none();
     let account_label = app.account_name.clone().unwrap_or_else(|| "current signed-in account".to_owned());
     egui::CollapsingHeader::new(format!("Local Library ({} lists, {} individual songs)", library.playlists.len(), library.songs.len()))
@@ -1119,7 +1121,7 @@ pub(super) fn panel(app: &mut App, ui: &mut egui::Ui) {
                         if local.opening.is_some() {
                             ui.spinner();
                         } else {
-                            local_toggle = ui.button(if app.playing() { "Pause" } else { "Resume" }).clicked();
+                            local_toggle = ui.button(if playing_local { "Pause" } else { "Resume" }).clicked();
                         }
                         local_stop = ui.button("Stop").clicked();
                     });
