@@ -967,6 +967,7 @@ impl App {
     }
 
     pub(super) fn next(&mut self) {
+        if super::local_library::next_local(self) { return; }
         if self.jam.guest() {
             return jam::request(self, crate::jam::Cmd::Skip);
         }

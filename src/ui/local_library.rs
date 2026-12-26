@@ -233,10 +233,23 @@ pub(super) fn toggle_local(app: &mut App) -> bool {
 
 pub(super) fn finish_local(app: &mut App, generation: u64) -> bool {
     if app.local_editor.playback.as_ref().is_some_and(|local| local.generation == generation) {
-        advance_local(app);
+        if app.sleep == Some(super::Sleep::SongEnd) {
+            app.set_sleep(None);
+            stop_local(app);
+        } else {
+            advance_local(app);
+        }
         return true;
     }
     false
+}
+
+pub(super) fn next_local(app: &mut App) -> bool {
+    let Some(local) = &app.local_editor.playback else { return false };
+    if !local.remaining.is_empty() {
+        advance_local(app);
+    }
+    true
 }
 
 fn advance_local(app: &mut App) {
@@ -304,7 +317,7 @@ pub(super) fn poll_local(app: &mut App) {
         app.audio.status.duration_ms.store(shared.duration_ms, Ordering::Relaxed);
         app.audio.send(crate::audio::AudioCmd::Start { generation, decoder, shared, at: std::time::Duration::ZERO });
     } else {
-        stop_local(app);
+        advance_local(app);
         app.toast("Could not open local audio. Check the file and its format.");
     }
 }
