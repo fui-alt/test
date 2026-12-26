@@ -31,6 +31,7 @@ impl App {
         }
         while let Ok(ev) = self.ch.audio_rx.try_recv() {
             match ev {
+                AudioEvent::Finished { generation } if super::local_library::finish_local(self, generation) => {}
                 AudioEvent::Finished { generation } if generation == self.generation && self.jam.guest() => {}
                 AudioEvent::Finished { generation } if generation == self.generation && self.sleep == Some(Sleep::SongEnd) => {
                     self.left_at_end();
@@ -486,6 +487,12 @@ impl App {
             Resp::RadioFailed { ask } => {
                 self.radio_pending.take_if(|p| *p == ask);
             }
+            Resp::LocalPlaylist { round, found } => {
+                super::local_library::finish_batch_item(self, round, found);
+            }
+            Resp::Link { to: LinkUse::LocalImport(round), found, .. } => {
+                super::local_library::finish_song_import(self, round, found);
+            }
             Resp::Link { link, to: LinkUse::Preview, found } => {
                 if crate::link::parse(&self.search_text).as_ref() == Some(&link) {
                     self.link_preview = match found {
@@ -628,6 +635,7 @@ impl App {
                 self.on_liked_many(video_ids, failed, like);
                 self.other_half_unliked(others);
             }
+            Resp::LocalPlaylistCopied { round, epoch, id, complete } => super::local_library::finish_copy(self, round, epoch, id, complete),
             Resp::PlaylistCreated { id, songs } => {
                 self.request_library();
                 self.toast(match songs {
@@ -1064,6 +1072,9 @@ impl App {
     /// Signed in or out: what belonged to the last account goes, and the new one's home,
     /// library and likes load.
     fn on_logged_in(&mut self, v: bool, now: f64) {
+        self.local_import_pending = None;
+        self.local_batch.reset();
+        super::local_library::reset_copy(self);
         // An Undo made meanwhile was the last account's: it isn't sent as this one.
         self.undo = None;
         // So is a question about adding to its playlist.

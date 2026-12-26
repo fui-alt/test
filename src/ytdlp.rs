@@ -1,11 +1,11 @@
 //! Last-resort stream resolution through yt-dlp: age-restricted songs on accounts
 //! without Premium (whose signed-in web streams need a PO token), or when the native
 //! signed-in path in `webmusic` breaks. yt-dlp solves the URL challenges with Node or
-//! Deno, which it can't get the audio without; where neither is installed, with the
-//! Node fetched for it (`node`), and with QuickJS while that's on its way.
+//! Deno. The fork does not select runtimes from PATH: only integrity-checked
+//! app-managed runtimes may run in the credential-bearing helper.
 //!
 //! yt-dlp is downloaded into the app's data folder on first use and refreshed
-//! weekly; QuickJS likewise, only where there's no Node or Deno, and monthly. Both come
+//! weekly; QuickJS likewise, when the managed Node is unavailable, and monthly. Both come
 //! from their latest GitHub release and must match the SHA-256 its API gives. The signed-in session is passed as a Netscape cookies file that exists
 //! only for the duration of the call.
 
@@ -79,13 +79,14 @@ async fn ensure(http: &reqwest::Client, data_dir: &Path, name: &str, repo: &str,
     let fresh = std::fs::metadata(&bin)
         .and_then(|m| m.modified())
         .is_ok_and(|t| SystemTime::now().duration_since(t).unwrap_or_default() < max_age);
-    if fresh {
+    if fresh && crate::vault::verified_binary(&bin) {
         return Ok(bin);
     }
     match fetch(http, &bin, repo, asset).await {
-        Err(e) if bin.is_file() => log::warn!("couldn't fetch a newer {name}, using the one here: {e:#}"),
+        Err(_) if crate::vault::verified_binary(&bin) => log::warn!("could not refresh {name}; retaining verified executable"),
         r => r?,
     }
+    anyhow::ensure!(crate::vault::verified_binary(&bin), "cached executable failed integrity verification");
     Ok(bin)
 }
 
@@ -107,6 +108,7 @@ async fn fetch(http: &reqwest::Client, bin: &Path, repo: &str, asset: &str) -> a
         std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))?;
     }
     std::fs::rename(&tmp, bin)?;
+    crate::vault::remember_binary(bin, &bytes)?;
     Ok(())
 }
 
@@ -116,6 +118,159 @@ fn download_of(release: &Value, asset: &str) -> Option<(String, String)> {
     Some((a["browser_download_url"].as_str()?.to_owned(), crate::update::asset_sha256(a)?))
 }
 
+/// Create a directory with an explicit, protected ACL before any sensitive data is written.
+#[cfg(windows)]
+fn private_directory(path: &Path) -> anyhow::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::Win32::Foundation::{CloseHandle, HANDLE, HLOCAL, LocalFree};
+    use windows::Win32::Security::{GetTokenInformation, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER, TokenUser};
+    use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
+    use windows::Win32::Storage::FileSystem::CreateDirectoryW;
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    use windows::core::{PCWSTR, PWSTR};
+
+    struct Token(HANDLE);
+    impl Drop for Token {
+        fn drop(&mut self) {
+            unsafe { let _ = CloseHandle(self.0); }
+        }
+    }
+    let mut token = HANDLE::default();
+    unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token)?; }
+    let token = Token(token);
+    let mut needed = 0;
+    unsafe { let _ = GetTokenInformation(token.0, TokenUser, None, 0, &mut needed); }
+    anyhow::ensure!(needed as usize >= std::mem::size_of::<TOKEN_USER>(), "cannot determine Windows user");
+    let mut storage = vec![0usize; (needed as usize).div_ceil(std::mem::size_of::<usize>())];
+    unsafe { GetTokenInformation(token.0, TokenUser, Some(storage.as_mut_ptr().cast()), needed, &mut needed)?; }
+    let mut sid = PWSTR::null();
+    unsafe { ConvertSidToStringSidW((*storage.as_ptr().cast::<TOKEN_USER>()).User.Sid, &mut sid)?; }
+    let user = unsafe { sid.to_string() };
+    unsafe { let _ = LocalFree(Some(HLOCAL(sid.0.cast()))); }
+    let user = user?;
+    // No inherited grants from the parent. Child files inherit only these two grants.
+    let descriptor = PrivateAcl::from_sddl(&format!("D:P(A;OICI;FA;;;{user})(A;OICI;FA;;;SY)"))?;
+    let attrs = SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: descriptor.0.0,
+        bInheritHandle: false.into(),
+    };
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    unsafe { CreateDirectoryW(PCWSTR(wide.as_ptr()), Some(&attrs))?; }
+    // Reject filesystems that cannot expose an ACL, and confirm the installed DACL.
+    if let Err(e) = verify_private_directory(path, &descriptor) {
+        let _ = std::fs::remove_dir(path);
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// Own a descriptor allocated by Windows' SDDL parser.
+#[cfg(windows)]
+struct PrivateAcl(windows::Win32::Security::PSECURITY_DESCRIPTOR);
+
+#[cfg(windows)]
+impl PrivateAcl {
+    fn from_sddl(sddl: &str) -> anyhow::Result<Self> {
+        use windows::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW;
+        use windows::Win32::Security::PSECURITY_DESCRIPTOR;
+        use windows::core::PCWSTR;
+        let wide: Vec<u16> = sddl.encode_utf16().chain(Some(0)).collect();
+        let mut descriptor = PSECURITY_DESCRIPTOR::default();
+        unsafe { ConvertStringSecurityDescriptorToSecurityDescriptorW(PCWSTR(wide.as_ptr()), 1, &mut descriptor, None)?; }
+        Ok(Self(descriptor))
+    }
+}
+
+#[cfg(windows)]
+impl Drop for PrivateAcl {
+    fn drop(&mut self) {
+        use windows::Win32::Foundation::{HLOCAL, LocalFree};
+        unsafe { let _ = LocalFree(Some(HLOCAL(self.0.0))); }
+    }
+}
+
+/// Compare the binary ACEs, not the SDDL spelling: Windows may reorder entries,
+/// abbreviate SIDs or represent the same access mask differently.
+#[cfg(windows)]
+fn private_acl_entries(descriptor: windows::Win32::Security::PSECURITY_DESCRIPTOR) -> anyhow::Result<Vec<Vec<u8>>> {
+    use windows::Win32::Security::{ACE_HEADER, ACL, GetAce, GetSecurityDescriptorControl, GetSecurityDescriptorDacl, SE_DACL_PROTECTED};
+    use windows::core::BOOL;
+    let mut control = Default::default();
+    let mut revision = 0;
+    unsafe { GetSecurityDescriptorControl(descriptor, &mut control, &mut revision)?; }
+    anyhow::ensure!(control & SE_DACL_PROTECTED.0 == SE_DACL_PROTECTED.0, "directory ACL is not protected");
+    let mut present = BOOL::default();
+    let mut defaulted = BOOL::default();
+    let mut acl: *mut ACL = std::ptr::null_mut();
+    unsafe { GetSecurityDescriptorDacl(descriptor, &mut present, &mut acl, &mut defaulted)?; }
+    anyhow::ensure!(present.as_bool() && !acl.is_null(), "directory ACL missing or null");
+    // Both descriptors are obtained from Windows, and GetAce supplies the address
+    // of each entry inside the ACL. Check the entry's bounds before copying it.
+    let acl_ref = unsafe { &*acl };
+    anyhow::ensure!(acl_ref.AceCount == 2, "directory ACL must contain exactly two grants");
+    let base = acl as usize;
+    let end = base.checked_add(acl_ref.AclSize as usize).ok_or_else(|| anyhow::anyhow!("invalid ACL size"))?;
+    let mut entries = Vec::with_capacity(2);
+    for index in 0..u32::from(acl_ref.AceCount) {
+        let mut entry = std::ptr::null_mut();
+        unsafe { GetAce(acl, index, &mut entry)?; }
+        let address = entry as usize;
+        anyhow::ensure!(address >= base + std::mem::size_of::<ACL>()
+            && address.checked_add(std::mem::size_of::<ACE_HEADER>()).is_some_and(|n| n <= end),
+            "invalid ACL entry");
+        let header = unsafe { &*entry.cast::<ACE_HEADER>() };
+        let size = usize::from(header.AceSize);
+        anyhow::ensure!(size >= std::mem::size_of::<ACE_HEADER>()
+            && address.checked_add(size).is_some_and(|n| n <= end), "invalid ACL entry size");
+        entries.push(unsafe { std::slice::from_raw_parts(entry.cast::<u8>(), size) }.to_vec());
+    }
+    entries.sort_unstable();
+    Ok(entries)
+}
+
+#[cfg(windows)]
+fn verify_private_directory(path: &Path, expected: &PrivateAcl) -> anyhow::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::Win32::Security::{DACL_SECURITY_INFORMATION, GetFileSecurityW, PSECURITY_DESCRIPTOR};
+    use windows::core::PCWSTR;
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut needed = 0;
+    unsafe { let _ = GetFileSecurityW(PCWSTR(wide.as_ptr()), DACL_SECURITY_INFORMATION.0, None, 0, &mut needed); }
+    anyhow::ensure!(needed > 0, "filesystem does not expose a directory ACL");
+    let mut storage = vec![0usize; (needed as usize).div_ceil(std::mem::size_of::<usize>())];
+    let descriptor = PSECURITY_DESCRIPTOR(storage.as_mut_ptr().cast());
+    unsafe { GetFileSecurityW(PCWSTR(wide.as_ptr()), DACL_SECURITY_INFORMATION.0, Some(descriptor), needed, &mut needed).ok()?; }
+    anyhow::ensure!(private_acl_entries(descriptor)? == private_acl_entries(expected.0)?,
+        "directory ACL does not match the private policy");
+    Ok(())
+}
+
+#[cfg(unix)]
+fn private_directory(path: &Path) -> anyhow::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    std::fs::DirBuilder::new().mode(0o700).create(path)?;
+    Ok(())
+}
+
+struct PrivateCookieDir(PathBuf);
+
+impl PrivateCookieDir {
+    fn new(data_dir: &Path) -> anyhow::Result<Self> {
+        let dir = std::path::absolute(data_dir)?.join(format!("cookie-private-{}", uuid::Uuid::new_v4()));
+        private_directory(&dir)?;
+        Ok(Self(dir))
+    }
+}
+
+impl Drop for PrivateCookieDir {
+    fn drop(&mut self) {
+        if std::fs::remove_dir_all(&self.0).is_err() {
+            log::warn!("temporary credential directory cleanup incomplete");
+        }
+    }
+}
+
 /// Cookie files a crash left behind, with the session in them: nothing's using them at launch.
 pub fn remove_leftover_cookies(data_dir: &Path) {
     let Ok(files) = std::fs::read_dir(data_dir) else { return };
@@ -123,40 +278,53 @@ pub fn remove_leftover_cookies(data_dir: &Path) {
         let name = f.file_name();
         let name = name.to_string_lossy();
         if name.starts_with("cookies-") && name.ends_with(".txt") {
-            let _ = std::fs::remove_file(f.path());
+            if std::fs::remove_file(f.path()).is_err() {
+                log::warn!("legacy temporary credential cleanup incomplete");
+            }
+        } else if name.strip_prefix("cookie-private-").is_some_and(|id| uuid::Uuid::parse_str(id).is_ok())
+            && std::fs::remove_dir_all(f.path()).is_err()
+        {
+            log::warn!("temporary credential directory cleanup incomplete");
         }
     }
 }
 
-/// Whether yt-dlp will find a JavaScript runtime of its own: Node or Deno on the `PATH`.
-fn has_runtime() -> bool {
-    let exe = |name: &str| if cfg!(windows) { format!("{name}.exe") } else { name.to_owned() };
-    let Some(path) = std::env::var_os("PATH") else { return false };
-    std::env::split_paths(&path).any(|dir| ["node", "deno"].iter().any(|n| dir.join(exe(n)).is_file()))
+/// Start with only the environment needed by the helper. In particular, do not
+/// pass API tokens, Python/Node injection variables, or TLS key-log settings.
+fn helper_command(bin: &Path) -> Command {
+    let mut cmd = Command::new(bin);
+    cmd.env_clear();
+    for key in ["SystemRoot", "WINDIR", "SystemDrive", "TEMP", "TMP", "TMPDIR", "HOME", "USERPROFILE", "LOCALAPPDATA", "APPDATA", "LANG", "LC_ALL"] {
+        if let Some(value) = std::env::var_os(key) {
+            cmd.env(key, value);
+        }
+    }
+    // Preserve explicitly selected system proxy behaviour, not arbitrary environment.
+    if matches!(crate::proxy::active(), crate::proxy::Setting::System) {
+        for key in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "all_proxy", "no_proxy"] {
+            if let Some(value) = std::env::var_os(key) {
+                cmd.env(key, value);
+            }
+        }
+    }
+    cmd.env("YTDLP_NO_PLUGINS", "1");
+    cmd
 }
 
 pub async fn resolve(http: &reqwest::Client, data_dir: &Path, cookie: &str, video_id: &str, format: Format) -> anyhow::Result<Stream> {
-    let bin = ensure(http, data_dir, BIN, REPO, ASSET, MAX_AGE).await?;
-    // Signed in, yt-dlp can't get at the audio without solving YouTube's challenges: with
-    // Node or Deno installed, or the Node fetched for it. Until that's here, QuickJS, at
-    // about twice the time a song.
-    let runtime = if has_runtime() {
-        None
-    } else if let Some(node) = crate::node::installed(http, data_dir) {
-        Some(format!("node:{}", node.display()))
+    let data_dir = std::path::absolute(data_dir)?;
+    let bin = ensure(http, &data_dir, BIN, REPO, ASSET, MAX_AGE).await?;
+    // Only use a managed runtime whose bytes have been checked. Do not search PATH.
+    let (kind, runtime) = if let Some(node) = crate::node::installed(http, &data_dir) {
+        ("node", node)
     } else {
-        crate::node::fetch_later(http, data_dir);
-        match ensure(http, data_dir, QJS, QJS_REPO, QJS_ASSET, QJS_MAX_AGE).await {
-            Ok(p) => Some(format!("quickjs:{}", p.display())),
-            Err(e) => {
-                log::warn!("no Node or Deno, and QuickJS couldn't be fetched: {e:#}");
-                None
-            }
-        }
+        crate::node::fetch_later(http, &data_dir);
+        let qjs = ensure(http, &data_dir, QJS, QJS_REPO, QJS_ASSET, QJS_MAX_AGE).await
+            .map_err(|_| anyhow::anyhow!("verified media helper runtime unavailable"))?;
+        ("quickjs", qjs)
     };
-    let data_dir = data_dir.to_owned();
     let (cookie, video_id) = (cookie.to_owned(), video_id.to_owned());
-    let mut s = tokio::task::spawn_blocking(move || run(&bin, runtime.as_deref(), &data_dir, &video_id, &cookie, format)).await??;
+    let mut s = tokio::task::spawn_blocking(move || run(&bin, kind, &runtime, &data_dir, &video_id, &cookie, format)).await??;
     // The range downloader needs the exact size; yt-dlp sometimes only estimates it.
     if format == Format::File && s.size == 0 {
         // Errors leave the URL out: it carries the client's IP address and signatures (logs).
@@ -168,28 +336,33 @@ pub async fn resolve(http: &reqwest::Client, data_dir: &Path, cookie: &str, vide
     Ok(s)
 }
 
-/// `runtime`: a JavaScript runtime yt-dlp is told about (`node:<path>`, `quickjs:<path>`)
-/// when there's no Node or Deno on the `PATH` for it to find.
-fn run(bin: &Path, runtime: Option<&str>, data_dir: &Path, video_id: &str, cookie: &str, format: Format) -> anyhow::Result<Stream> {
-    // Unique name per call; removed on every exit path by the guard below.
-    let nonce = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
-    let jar = data_dir.join(format!("cookies-{nonce}.txt"));
-    struct Remove<'a>(&'a Path);
-    impl Drop for Remove<'_> {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_file(self.0);
-        }
-    }
-    let _guard = Remove(&jar);
+/// Refuse to create a cookie file unless both helper binaries are still verified.
+fn run(bin: &Path, kind: &str, runtime: &Path, data_dir: &Path, video_id: &str, cookie: &str, format: Format) -> anyhow::Result<Stream> {
+    anyhow::ensure!(bin.is_absolute() && runtime.is_absolute(), "media helper path is not absolute");
+    anyhow::ensure!(crate::vault::verified_binary(bin) && crate::vault::verified_binary(runtime), "media helper integrity verification failed");
+    // The protected directory exists before any sensitive bytes are written.
+    let private = PrivateCookieDir::new(data_dir)?;
+    let jar = private.0.join("cookies.txt");
     let mut txt = String::from("# Netscape HTTP Cookie File\n");
     for kv in cookie.split(';') {
         if let Some((k, v)) = kv.trim().split_once('=') {
             txt.push_str(&format!(".youtube.com\tTRUE\t/\tTRUE\t2147483647\t{k}\t{v}\n"));
         }
     }
-    std::fs::write(&jar, txt)?;
+    // Never overwrite a pre-existing file or follow a symlink at this path.
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&jar)?;
+    std::io::Write::write_all(&mut file, txt.as_bytes())?;
+    drop(file);
 
-    let mut cmd = Command::new(bin);
+    let mut cmd = helper_command(bin);
+    cmd.current_dir(&private.0);
     let selector = match format {
         // A video with dubbed audio has no plain "140" (it's 140-0, 140-1, …), and
         // `bestaudio` puts its original track first.
@@ -204,9 +377,10 @@ fn run(bin: &Path, runtime: Option<&str>, data_dir: &Path, video_id: &str, cooki
         }
     };
     // No colours, even if its own config asks for them: `warnings` reads its stderr.
-    cmd.args(["--js-runtimes", "node", "--no-playlist", "--no-cache-dir", "--color", "never", "-f", &selector, "-j", "--cookies"])
+    cmd.args(["--ignore-config", "--no-plugin-dirs", "--no-js-runtimes", "--no-playlist", "--no-cache-dir", "--color", "never", "-f", &selector, "-j", "--cookies"])
         .arg(&jar)
-        .args(runtime.into_iter().flat_map(|r| ["--js-runtimes", r]))
+        .arg("--js-runtimes")
+        .arg(format!("{kind}:{}", runtime.display()))
         .args(crate::proxy::ytdlp_args())
         .arg(format!("https://music.youtube.com/watch?v={video_id}"));
     crate::proxy::ytdlp_env(&mut cmd);
@@ -262,11 +436,10 @@ fn run(bin: &Path, runtime: Option<&str>, data_dir: &Path, video_id: &str, cooki
     }
     if !out.status.success() {
         let line = error(&err);
-        // No runtime to solve the challenges with: only the video's preview images were left.
-        if line.contains("Requested format is not available") && runtime.is_none() && !has_runtime() {
-            anyhow::bail!("this song needs Node.js (nodejs.org) installed to play");
+        if line.contains("Requested format is not available") {
+            anyhow::bail!("requested audio format is unavailable");
         }
-        anyhow::bail!("{}", line.trim());
+        anyhow::bail!("yt-dlp failed (external diagnostics redacted)");
     }
     let v: Value = serde_json::from_slice(&out.stdout)?;
     // yt-dlp writes the cookies back, with any Google replaced while it ran.
@@ -333,6 +506,48 @@ fn warnings(stderr: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn helper_environment_only_has_explicit_allowlisted_keys() {
+        let cmd = helper_command(Path::new("fixture"));
+        let keys: Vec<String> = cmd.get_envs().map(|(k, _)| k.to_string_lossy().to_ascii_uppercase()).collect();
+        assert!(keys.iter().any(|k| k == "YTDLP_NO_PLUGINS"));
+        for key in ["PATH", "NODE_OPTIONS", "PYTHONPATH", "SSLKEYLOGFILE", "GITHUB_TOKEN", "AWS_SECRET_ACCESS_KEY"] {
+            assert!(!keys.iter().any(|k| k == key));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn private_acl_comparison_uses_binary_entries() {
+        let expected = PrivateAcl::from_sddl("D:P(A;OICI;FA;;;S-1-5-18)(A;OICI;FA;;;S-1-5-19)").unwrap();
+        let same = PrivateAcl::from_sddl("D:P(A;CIOI;0x1f01ff;;;LS)(A;CIOI;FA;;;SY)").unwrap();
+        let wanted = private_acl_entries(expected.0).unwrap();
+        assert_eq!(private_acl_entries(same.0).unwrap(), wanted);
+        let other = PrivateAcl::from_sddl("D:P(A;OICI;FA;;;WD)(A;OICI;FA;;;SY)").unwrap();
+        assert_ne!(private_acl_entries(other.0).unwrap(), wanted);
+        let less = PrivateAcl::from_sddl("D:P(A;OICI;FR;;;LS)(A;OICI;FA;;;SY)").unwrap();
+        assert_ne!(private_acl_entries(less.0).unwrap(), wanted);
+        let extra = PrivateAcl::from_sddl("D:P(A;OICI;FA;;;LS)(A;OICI;FA;;;SY)(A;OICI;FR;;;WD)").unwrap();
+        assert!(private_acl_entries(extra.0).is_err());
+        let unprotected = PrivateAcl::from_sddl("D:(A;OICI;FA;;;LS)(A;OICI;FA;;;SY)").unwrap();
+        assert!(private_acl_entries(unprotected.0).is_err());
+    }
+
+    #[test]
+    fn private_cookie_directory_is_unique_and_cleaned_up() {
+        let root = std::env::temp_dir().join(format!("ytm-fork-private-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        let first = PrivateCookieDir::new(&root).unwrap();
+        let second = PrivateCookieDir::new(&root).unwrap();
+        assert_ne!(first.0, second.0);
+        let path = first.0.clone();
+        std::fs::write(path.join("fixture.txt"), b"synthetic test data").unwrap();
+        drop(first);
+        assert!(!path.exists());
+        drop(second);
+        std::fs::remove_dir(root).unwrap();
+    }
 
     #[test]
     fn its_warnings_are_picked_out_of_stderr() {

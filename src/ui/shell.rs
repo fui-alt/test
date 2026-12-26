@@ -1161,8 +1161,9 @@ pub fn top_bar(app: &mut App, ui: &mut Ui) {
             edit.request_focus();
         }
         app.search_focused = edit.has_focus();
-        if edit.gained_focus() && app.search_text.trim().is_empty() && app.logged_in {
+        if edit.gained_focus() && (!app.search_text.trim().is_empty() || app.logged_in) {
             app.suggest_due = Some(ui.input(|i| i.time));
+            ui.ctx().request_repaint();
         }
         // Recognize song, at the box's end: in the accent while it listens, and a click stops it.
         let busy = app.recognize.busy();
@@ -1188,6 +1189,8 @@ pub fn top_bar(app: &mut App, ui: &mut Ui) {
             icon_at(ui, x.center(), icon::X, 16.0, theme::lerp_color(theme::text_dim(), theme::text(), h));
             if resp.clicked() {
                 app.search_text.clear();
+                app.suggest_round = app.suggest_round.wrapping_add(1);
+                ui.ctx().request_repaint();
                 app.suggestions = Default::default();
                 app.suggest_sel = None;
                 app.suggest_due = Some(ui.input(|i| i.time));
@@ -1200,10 +1203,11 @@ pub fn top_bar(app: &mut App, ui: &mut Ui) {
         if edit.changed() {
             app.suggest_sel = None;
             let now = ui.input(|i| i.time);
+            app.suggest_round = app.suggest_round.wrapping_add(1);
+            app.suggestions = Default::default();
             app.suggest_due = Some(now + 0.22);
-            if app.search_text.trim().is_empty() {
-                app.suggestions = Default::default();
-            }
+            // An idle player may not paint again without a wake at the debounce deadline.
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(220));
         }
         if edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
             let sel = app.suggest_sel.filter(|_| fresh);

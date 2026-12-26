@@ -291,6 +291,7 @@ impl App {
     /// whenever its window comes back into focus with nothing playing, so a song
     /// started on the phone is here to carry on with.
     pub(super) fn sync_server_queue(&mut self, refocused: bool, now: f64) {
+        if super::local_library::local_playing(self) { return; }
         if self.playing() {
             self.listened_at = crate::unix_secs();
         }
@@ -305,6 +306,7 @@ impl App {
     /// Take up what another device was playing, paused at its start like a restored
     /// session, when it played there after anything played here.
     pub(super) fn adopt_server_queue(&mut self, q: crate::ytm::ServerQueue) {
+        if super::local_library::local_playing(self) { return; }
         let Some(track) = q.tracks.get(q.index).cloned() else { return };
         let idle = !self.playing() && !self.buffering && !self.jam.active();
         // A minute's slack: this app's own plays reach that queue too.
@@ -534,6 +536,7 @@ impl App {
 
     /// `Swap`: the same play going on as its song version or its music video, from `at`.
     fn start_current(&mut self, at: Duration, report: bool, start: Start) {
+        super::local_library::stop_local(self);
         let kept = matches!(start, Start::Kept);
         let swap = (std::mem::take(&mut self.resume_as_song) && !kept) || matches!(start, Start::Swap);
         let picked = std::mem::take(&mut self.picked) && std::env::var_os("YTM_SMOKE").is_none();
@@ -688,7 +691,7 @@ impl App {
         self.audio.set_gapless(self.gapless);
     }
 
-    fn alloc_generation(&mut self) -> u64 {
+    pub(super) fn alloc_generation(&mut self) -> u64 {
         self.gen_counter += 1;
         self.gen_counter
     }
@@ -709,11 +712,10 @@ impl App {
 
     /// Stage the next track's decoder ahead of the current song's end for gapless handoff.
     pub(super) fn stage_next(&mut self, after: u64) {
-        if after != self.generation || !self.gapless || self.crossfade || self.jam.guest() || !self.audio.status.started(after) {
-            return;
-        }
-        // A-B repeat goes back before the end: no next song to fetch on every pass.
-        if self.ab_stretch().is_some() {
+        if after != self.generation
+            || !gapless_allowed(self.gapless, self.crossfade, self.jam.guest(), self.ab_stretch().is_some())
+            || !self.audio.status.started(after)
+        {
             return;
         }
         let repeat_one = self.repeats_one();
@@ -740,9 +742,7 @@ impl App {
         let Some(staged) = &self.staged else { return };
         let repeat_one = self.repeats_one();
         let expected = self.gapless_next(repeat_one);
-        let matches = self.gapless
-            && !self.crossfade
-            && !self.jam.guest()
+        let matches = gapless_allowed(self.gapless, self.crossfade, self.jam.guest(), self.ab_stretch().is_some())
             && staged.after == self.generation
             && staged.repeat_one == repeat_one
             && expected.is_some_and(|t| t.id == staged.track.id && self.wants_song_version(t) == staged.want_song);
@@ -767,12 +767,18 @@ impl App {
     /// The staged gapless track `generation` began playing seamlessly after the previous song:
     /// advance the queue and refresh UI/media/lyrics without touching the audio player.
     pub(super) fn on_gapless_advanced(&mut self, generation: u64) {
+        // The audio thread publishes wanted_gen before sending this event. A queued
+        // notification from before a user skip must not consume a newer staged track.
+        if self.audio.status.wanted_gen.load(Ordering::Acquire) != generation {
+            return;
+        }
         self.sync_staged();
-        let Some(staged) = self.staged.take().filter(|s| s.generation == generation) else {
+        let Some(staged) = take_staged_generation(&mut self.staged, generation) else {
             // `clear_staged` raced with the audio thread's gate: the engine already switched
             // to `generation` by itself (`wanted_gen == generation`). Catch up as if the
             // previous song had finished so UI and engine stay on the same generation.
             if self.audio.status.wanted_gen.load(Ordering::Relaxed) == generation {
+                self.clear_staged();
                 self.left_at_end();
                 let before = self.generation;
                 if !self.jam.guest() {
@@ -961,6 +967,7 @@ impl App {
     }
 
     pub(super) fn next(&mut self) {
+        if super::local_library::next_local(self) { return; }
         if self.jam.guest() {
             return jam::request(self, crate::jam::Cmd::Skip);
         }
@@ -1001,6 +1008,7 @@ impl App {
     }
 
     pub(super) fn prev(&mut self) {
+        if super::local_library::prev_local(self) { return; }
         if self.jam.guest() {
             return jam::request(self, crate::jam::Cmd::Prev);
         }
@@ -1025,6 +1033,7 @@ impl App {
     }
 
     pub(super) fn toggle(&mut self) {
+        if super::local_library::toggle_local(self) { return; }
         self.offline_play_pending = None;
         if self.queue.index.is_none() {
             return;
@@ -1063,7 +1072,55 @@ impl App {
     }
 }
 
+/// A-B repeat goes back before the end: don't stage a successor, and invalidate
+/// one already staged when the listener enables a loop.
+fn gapless_allowed(enabled: bool, crossfade: bool, guest: bool, ab_loop: bool) -> bool {
+    enabled && !crossfade && !guest && !ab_loop
+}
+
+/// Consume only the decoder that the audio thread actually started. A delayed event
+/// must not remove a different decoder that is still waiting to start.
+fn take_staged_generation(staged: &mut Option<StagedNext>, generation: u64) -> Option<StagedNext> {
+    if staged.as_ref().is_some_and(|s| s.generation == generation) {
+        staged.take()
+    } else {
+        None
+    }
+}
+
 /// `at` moved by `ms`, not before the start.
 fn shifted(at: Duration, ms: i64) -> Duration {
     Duration::from_millis((at.as_millis() as i64).saturating_add(ms).max(0) as u64)
+}
+
+#[cfg(test)]
+mod gapless_event_tests {
+    use super::{StagedNext, Track, gapless_allowed, take_staged_generation};
+
+    #[test]
+    fn enabling_ab_loop_disallows_gapless_staging_and_handoff() {
+        assert!(gapless_allowed(true, false, false, false));
+        assert!(!gapless_allowed(true, false, false, true));
+        assert!(!gapless_allowed(false, false, false, false));
+        assert!(!gapless_allowed(true, true, false, false));
+        assert!(!gapless_allowed(true, false, true, false));
+        assert!(gapless_allowed(true, false, false, false));
+    }
+
+    #[test]
+    fn stale_gapless_event_does_not_consume_newer_staged_track() {
+        let mut staged = Some(StagedNext {
+            after: 3,
+            generation: 4,
+            repeat_one: false,
+            want_song: false,
+            track: Track { id: "next".into(), ..Default::default() },
+            song: None,
+        });
+        assert!(take_staged_generation(&mut staged, 2).is_none());
+        assert_eq!(staged.as_ref().unwrap().generation, 4);
+        assert_eq!(take_staged_generation(&mut staged, 4).unwrap().track.id, "next");
+        assert!(staged.is_none());
+        assert!(take_staged_generation(&mut staged, 4).is_none());
+    }
 }

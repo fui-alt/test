@@ -28,8 +28,17 @@ pub fn shuffle_to_play(t: &mut [Track], q: &Queue) {
     }
     let current = q.current();
     shuffle(&mut t[..shown], current.map_or(&[][..], std::slice::from_ref), |t| t);
-    if shown > 1 && current.is_some_and(|c| c.id == t[0].id) {
-        t.swap(0, 1);
+    avoid_current_first(&mut t[..shown], current);
+}
+
+/// If the first song is the one already playing, choose a different one when possible.
+/// A playlist can contain the same video ID more than once.
+fn avoid_current_first(t: &mut [Track], current: Option<&Track>) {
+    if let Some(c) = current
+        && t.first().is_some_and(|first| first.id == c.id)
+        && let Some(i) = t.iter().position(|song| song.id != c.id)
+    {
+        t.swap(0, i);
     }
 }
 
@@ -205,7 +214,7 @@ impl Rng {
 
 #[cfg(test)]
 mod tests {
-    use super::{Rng, dither, merge, shuffle_to_play, spread};
+    use super::{Rng, avoid_current_first, dither, merge, shuffle_to_play, spread};
     use crate::model::{Link, Track};
     use crate::ui::queue::{Queue, Repeat};
 
@@ -323,6 +332,20 @@ mod tests {
             let most = a.iter().map(|x| a.iter().filter(|y| *y == x).count()).max().unwrap();
             assert_eq!(longest(&v), most.div_ceil(a.len() - most + 1), "seed {seed}: {a:?}");
         }
+    }
+
+    #[test]
+    fn playing_shuffled_skips_duplicate_copies_of_the_current_song() {
+        let current = tracks(&["a/x/1"]).remove(0);
+        let mut t = tracks(&["a/x/1", "a/x/1", "b/y/1", "c/z/1"]);
+        t[3].explicit = true;
+        avoid_current_first(&mut t[..3], Some(&current));
+        assert_eq!(t.iter().map(|song| song.id.as_str()).collect::<Vec<_>>(), ["b/y/1", "a/x/1", "a/x/1", "c/z/1"]);
+        let mut duplicates = tracks(&["a/x/1", "a/x/1"]);
+        avoid_current_first(&mut duplicates, Some(&current));
+        assert_eq!(duplicates.len(), 2);
+        assert!(duplicates.iter().all(|song| song.id == current.id));
+        avoid_current_first(&mut [], Some(&current));
     }
 
     #[test]

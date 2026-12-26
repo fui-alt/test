@@ -440,7 +440,14 @@ impl<S: rodio::Source> Iterator for Meter<S> {
     type Item = rodio::Sample;
     fn next(&mut self) -> Option<Self::Item> {
         if let Some(gate) = self.gate.take() {
-            if gate.cancelled.load(Ordering::Acquire) || gate.prev_failed.load(Ordering::Acquire) || self.status.hushed.load(Ordering::Acquire) || self.status.stop_at_end.load(Ordering::Relaxed) {
+            // The UI invalidates the generation before sending ClearNext. The mixer can
+            // reach this gate before the audio thread consumes that command.
+            if self.status.staged_gen.load(Ordering::Acquire) != gate.generation
+                || gate.cancelled.load(Ordering::Acquire)
+                || gate.prev_failed.load(Ordering::Acquire)
+                || self.status.hushed.load(Ordering::Acquire)
+                || self.status.stop_at_end.load(Ordering::Relaxed)
+            {
                 self.aborted = true;
                 return None;
             }
@@ -1933,7 +1940,7 @@ fn run(
                     old.cancel();
                 }
                 current = generation;
-                seekable = !at.is_zero();
+                seekable = s.is_local() || !at.is_zero();
                 // A new slot: a seek still being built for the last song keeps the old one.
                 prepared_seek = start_prepared_seek(&s, seekable);
                 ending_sent = false;
@@ -2490,7 +2497,7 @@ fn run(
             // podcast feed's file: the ads its host puts in make it run longer than YouTube
             // Music's length, so it plays to its real end.
             let crossfade = Duration::from_millis(status.crossfade_ms.load(Ordering::Relaxed) as u64).mul_f32(status.speed());
-            let fades = !crossfade.is_zero() && shared.as_ref().is_some_and(|s| s.error().is_none() && !s.feed);
+            let fades = !crossfade.is_zero() && shared.as_ref().is_some_and(|s| s.error().is_none() && !s.feed && !s.is_local());
             // Where its music ends is looked for a while before, once it's all here: a
             // second decoder then never waits on (or steers) the download. (Long mixes,
             // never kept whole, end as before.)
@@ -2534,7 +2541,7 @@ fn run(
                 && !status.hushed.load(Ordering::Relaxed)
                 && let Some(d) = length
                 && pos + stage_before >= d
-                && shared.as_ref().is_some_and(|s| s.error().is_none() && !s.feed)
+                && shared.as_ref().is_some_and(|s| s.error().is_none() && !s.feed && !s.is_local())
             {
                 prepare_sent = true;
                 let _ = events.send(AudioEvent::PrepareNext { generation: current });
@@ -3277,6 +3284,7 @@ mod tests {
         let player = Player::connect_new(&mixer);
         player.set_volume(1.0);
         let status = Arc::new(AudioStatus::default());
+        status.staged_gen.store(2, Ordering::Release);
         let (tx, rx) = unbounded();
         let started = Arc::new(AtomicBool::new(false));
         let first = rodio::buffer::SamplesBuffer::new(NonZero::new(1).unwrap(), NonZero::new(48_000).unwrap(), vec![1.0; 128]);
@@ -3307,13 +3315,14 @@ mod tests {
     }
 
     #[test]
-    fn cancelled_or_failed_gapless_track_plays_nothing() {
+    fn cancelled_failed_or_stale_gapless_track_plays_nothing() {
         use std::num::NonZero;
-        for (cancel, fail) in [(true, false), (false, true)] {
+        for (cancel, fail, staged_gen) in [(true, false, 2), (false, true, 2), (false, false, 0), (false, false, 3)] {
             let (mixer, mut source) = rodio::mixer::mixer(NonZero::new(1).unwrap(), NonZero::new(48_000).unwrap());
             let player = Player::connect_new(&mixer);
             player.set_volume(1.0);
             let status = Arc::new(AudioStatus::default());
+            status.staged_gen.store(2, Ordering::Release);
             let (tx, rx) = unbounded();
             let started = Arc::new(AtomicBool::new(false));
             let first = rodio::buffer::SamplesBuffer::new(NonZero::new(1).unwrap(), NonZero::new(48_000).unwrap(), vec![0.8; 64]);
@@ -3326,6 +3335,9 @@ mod tests {
                 started: started.clone(),
                 tx,
             }));
+            // Model a UI clear or replacement before the mixer reaches the queued source,
+            // while the audio thread has not yet set the queued source's cancelled flag.
+            status.staged_gen.store(staged_gen, Ordering::Release);
             player.play();
             let out: Vec<f32> = source.by_ref().take(128).collect();
             assert!(out[..64].iter().all(|&s| (s - 0.8).abs() < 1e-5));
