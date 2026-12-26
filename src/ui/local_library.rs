@@ -177,6 +177,8 @@ struct LocalPlayback {
     name: String,
     generation: u64,
     opening: Option<Receiver<Option<OpenedAudio>>>,
+    remaining: std::collections::VecDeque<LocalFile>,
+    ctx: egui::Context,
 }
 
 fn open_local_audio(file: &LocalFile) -> Option<OpenedAudio> {
@@ -231,10 +233,28 @@ pub(super) fn toggle_local(app: &mut App) -> bool {
 
 pub(super) fn finish_local(app: &mut App, generation: u64) -> bool {
     if app.local_editor.playback.as_ref().is_some_and(|local| local.generation == generation) {
-        stop_local(app);
+        advance_local(app);
         return true;
     }
     false
+}
+
+fn advance_local(app: &mut App) {
+    let Some(local) = &mut app.local_editor.playback else { return };
+    let mut remaining = std::mem::take(&mut local.remaining);
+    let ctx = local.ctx.clone();
+    if let Some(file) = remaining.pop_front() {
+        if !local_allowed(app) {
+            stop_local(app);
+            return;
+        }
+        begin_local(app, file, &ctx);
+        if let Some(next) = &mut app.local_editor.playback {
+            next.remaining = remaining;
+        }
+    } else {
+        stop_local(app);
+    }
 }
 
 fn begin_local(app: &mut App, file: LocalFile, ctx: &egui::Context) {
@@ -253,6 +273,7 @@ fn begin_local(app: &mut App, file: LocalFile, ctx: &egui::Context) {
     let (tx, rx) = mpsc::channel();
     app.local_editor.playback = Some(LocalPlayback {
         name: file.name().to_owned(), generation: app.generation, opening: Some(rx),
+        remaining: Default::default(), ctx: ctx.clone(),
     });
     let ctx = ctx.clone();
     std::thread::spawn(move || {
@@ -1084,6 +1105,8 @@ pub(super) fn panel(app: &mut App, ui: &mut egui::Ui) {
     let mut copy = None;
     let mut local_start = None;
     let mut local_stop = false;
+    let mut local_next = false;
+    let mut local_add = None;
     let mut local_toggle = false;
     let mut local_seek = None;
     let can_play_local = local_allowed(app);
@@ -1124,6 +1147,8 @@ pub(super) fn panel(app: &mut App, ui: &mut egui::Ui) {
                             local_toggle = ui.button(if playing_local { "Pause" } else { "Resume" }).clicked();
                         }
                         local_stop = ui.button("Stop").clicked();
+                        local_next = ui.add_enabled(!local.remaining.is_empty(), egui::Button::new("Next")).clicked();
+                        ui.label(format!("{} queued", local.remaining.len()));
                     });
                     if local.opening.is_none()
                         && let Some(duration) = app.audio.status.duration()
@@ -1149,6 +1174,9 @@ pub(super) fn panel(app: &mut App, ui: &mut egui::Ui) {
                             ui.label(file.name());
                             if ui.add_enabled(can_play_local, egui::Button::new("Play")).clicked() {
                                 local_start = Some(file.clone());
+                            }
+                            if ui.add_enabled(app.local_editor.playback.as_ref().is_some_and(|p| p.remaining.len() < MAX_LISTS), egui::Button::new("Add to local queue")).clicked() {
+                                local_add = Some(file.clone());
                             }
                             if ui.button("Remove reference").clicked() {
                                 change = Some(Change::RemoveFile(index));
@@ -1205,6 +1233,13 @@ pub(super) fn panel(app: &mut App, ui: &mut egui::Ui) {
         }
     });
     if local_stop { stop_local(app); }
+    else if local_next { advance_local(app); }
+    if let Some(file) = local_add
+        && let Some(local) = &mut app.local_editor.playback
+        && local.remaining.len() < MAX_LISTS
+    {
+        local.remaining.push_back(file);
+    }
     if local_toggle { toggle_local(app); }
     if let Some(at) = local_seek { app.audio.send(crate::audio::AudioCmd::Seek(at)); }
     if let Some(file) = local_start { begin_local(app, file, ui.ctx()); }
