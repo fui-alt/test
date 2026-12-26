@@ -4259,6 +4259,7 @@ pub(super) fn play_on_menu(app: &mut App, opened: bool, popup: egui::Popup, widt
         });
     });
     if let Some((to, name)) = pick {
+        if to.is_remote() { super::local_library::stop_local(app); }
         app.audio.send(crate::audio::AudioCmd::SetDestination(to.clone()));
         app.destination = to;
         app.destination_name = name;

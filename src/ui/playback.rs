@@ -291,6 +291,7 @@ impl App {
     /// whenever its window comes back into focus with nothing playing, so a song
     /// started on the phone is here to carry on with.
     pub(super) fn sync_server_queue(&mut self, refocused: bool, now: f64) {
+        if super::local_library::local_playing(self) { return; }
         if self.playing() {
             self.listened_at = crate::unix_secs();
         }
@@ -305,6 +306,7 @@ impl App {
     /// Take up what another device was playing, paused at its start like a restored
     /// session, when it played there after anything played here.
     pub(super) fn adopt_server_queue(&mut self, q: crate::ytm::ServerQueue) {
+        if super::local_library::local_playing(self) { return; }
         let Some(track) = q.tracks.get(q.index).cloned() else { return };
         let idle = !self.playing() && !self.buffering && !self.jam.active();
         // A minute's slack: this app's own plays reach that queue too.
@@ -534,6 +536,7 @@ impl App {
 
     /// `Swap`: the same play going on as its song version or its music video, from `at`.
     fn start_current(&mut self, at: Duration, report: bool, start: Start) {
+        super::local_library::stop_local(self);
         let kept = matches!(start, Start::Kept);
         let swap = (std::mem::take(&mut self.resume_as_song) && !kept) || matches!(start, Start::Swap);
         let picked = std::mem::take(&mut self.picked) && std::env::var_os("YTM_SMOKE").is_none();
@@ -688,7 +691,7 @@ impl App {
         self.audio.set_gapless(self.gapless);
     }
 
-    fn alloc_generation(&mut self) -> u64 {
+    pub(super) fn alloc_generation(&mut self) -> u64 {
         self.gen_counter += 1;
         self.gen_counter
     }
@@ -1028,6 +1031,7 @@ impl App {
     }
 
     pub(super) fn toggle(&mut self) {
+        if super::local_library::toggle_local(self) { return; }
         self.offline_play_pending = None;
         if self.queue.index.is_none() {
             return;

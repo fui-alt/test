@@ -168,6 +168,124 @@ pub(super) struct Editor {
     add_query: String,
     file_picker: Option<Receiver<Option<FileSelection>>>,
     copy_pending: Option<(u64, u64)>,
+    playback: Option<LocalPlayback>,
+}
+
+type OpenedAudio = (crate::stream::TrackDecoder, Arc<crate::stream::Shared>);
+
+struct LocalPlayback {
+    name: String,
+    generation: u64,
+    opening: Option<Receiver<Option<OpenedAudio>>>,
+}
+
+fn open_local_audio(file: &LocalFile) -> Option<OpenedAudio> {
+    use lofty::{config::ParseOptions, file::{AudioFile, FileType}, probe::Probe};
+    let path = Path::new(&file.path);
+    if !LocalFile::valid_path(path) { return None; }
+    let canonical = path.canonicalize().ok()?;
+    if canonical != path || !LocalFile::valid_path(&canonical) { return None; }
+    let mut input = std::fs::File::open(canonical).ok()?;
+    if !input.metadata().ok().is_some_and(|m| m.is_file() && m.len() > 0) { return None; }
+    let expected = match path.extension()?.to_str()?.to_ascii_lowercase().as_str() {
+        "mp3" => FileType::Mpeg,
+        "m4a" => FileType::Mp4,
+        "opus" => FileType::Opus,
+        _ => return None,
+    };
+    let probe = Probe::new(std::io::BufReader::new(&mut input))
+        .options(ParseOptions::new().read_tags(false)).guess_file_type().ok()?;
+    if probe.file_type() != Some(expected) { return None; }
+    let duration = probe.read().ok()?.properties().duration().as_millis() as u64;
+    let shared = crate::stream::Shared::from_local_file(input, expected == FileType::Opus, duration).ok()?;
+    let decoder = crate::stream::decoder(shared.clone(), true).ok()?;
+    Some((decoder, shared))
+}
+
+pub(super) fn local_playing(app: &App) -> bool {
+    app.local_editor.playback.is_some()
+}
+
+// The first local playback mode has no online queue, radio, jam or network speakers.
+fn local_allowed(app: &App) -> bool {
+    app.queue.entries.is_empty() && !app.jam.active() && !app.destination.is_remote()
+        && !app.buffering
+}
+
+pub(super) fn stop_local(app: &mut App) {
+    if app.local_editor.playback.take().is_some() {
+        app.generation = app.alloc_generation();
+        app.audio.status.wanted_gen.store(app.generation, Ordering::Relaxed);
+        app.audio.send(crate::audio::AudioCmd::Stop);
+        app.audio.status.duration_ms.store(0, Ordering::Relaxed);
+    }
+}
+
+pub(super) fn toggle_local(app: &mut App) -> bool {
+    let Some(local) = &app.local_editor.playback else { return false };
+    if local.opening.is_none() {
+        app.audio.send(if app.playing() { crate::audio::AudioCmd::Pause } else { crate::audio::AudioCmd::Resume });
+    }
+    true
+}
+
+pub(super) fn finish_local(app: &mut App, generation: u64) -> bool {
+    if app.local_editor.playback.as_ref().is_some_and(|local| local.generation == generation) {
+        stop_local(app);
+        return true;
+    }
+    false
+}
+
+fn begin_local(app: &mut App, file: LocalFile, ctx: &egui::Context) {
+    if !local_allowed(app) { return; }
+    stop_local(app);
+    app.drop_pending_play();
+    app.clear_staged();
+    app.left_from = None;
+    app.resume_at = None;
+    app.ab_loop = None;
+    app.lyrics = None;
+    app.segments = None;
+    app.generation = app.alloc_generation();
+    app.audio.status.wanted_gen.store(app.generation, Ordering::Relaxed);
+    app.audio.send(crate::audio::AudioCmd::Stop);
+    let (tx, rx) = mpsc::channel();
+    app.local_editor.playback = Some(LocalPlayback {
+        name: file.name().to_owned(), generation: app.generation, opening: Some(rx),
+    });
+    let ctx = ctx.clone();
+    std::thread::spawn(move || {
+        let _ = tx.send(open_local_audio(&file));
+        ctx.request_repaint();
+    });
+}
+
+pub(super) fn poll_local(app: &mut App) {
+    if !local_allowed(app) {
+        stop_local(app);
+        return;
+    }
+    let Some(local) = &mut app.local_editor.playback else { return };
+    let Some(rx) = &local.opening else { return };
+    let result = match rx.try_recv() {
+        Ok(result) => result,
+        Err(TryRecvError::Empty) => return,
+        Err(TryRecvError::Disconnected) => None,
+    };
+    let generation = local.generation;
+    local.opening = None;
+    if generation != app.generation {
+        app.local_editor.playback = None;
+        return;
+    }
+    if let Some((decoder, shared)) = result {
+        app.audio.status.duration_ms.store(shared.duration_ms, Ordering::Relaxed);
+        app.audio.send(crate::audio::AudioCmd::Start { generation, decoder, shared, at: std::time::Duration::ZERO });
+    } else {
+        stop_local(app);
+        app.toast("Could not open local audio. Check the file and its format.");
+    }
 }
 
 enum Change {
@@ -964,6 +1082,11 @@ pub(super) fn panel(app: &mut App, ui: &mut egui::Ui) {
     let mut import = false;
     let mut cancel = false;
     let mut copy = None;
+    let mut local_start = None;
+    let mut local_stop = false;
+    let mut local_toggle = false;
+    let mut local_seek = None;
+    let can_play_local = local_allowed(app);
     let copy_ready = batch_current(app) && app.local_editor.copy_pending.is_none();
     let account_label = app.account_name.clone().unwrap_or_else(|| "current signed-in account".to_owned());
     egui::CollapsingHeader::new(format!("Local Library ({} lists, {} individual songs)", library.playlists.len(), library.songs.len()))
@@ -989,7 +1112,26 @@ pub(super) fn panel(app: &mut App, ui: &mut egui::Ui) {
         let query = app.local_library_search.trim().to_lowercase();
         egui::CollapsingHeader::new(format!("Local audio files ({})", library.files.len()))
             .id_salt("local-audio-files").show(ui, |ui| {
-                ui.label("File catalog preview: new files are checked for a matching audio format. In-app playback is not available yet. Removing a reference never deletes the original file.");
+                ui.label("Play local files on this device. Clear the online queue and leave any listening room before starting. Removing a reference never deletes the original file.");
+                if let Some(local) = &app.local_editor.playback {
+                    ui.label(format!("Local: {}", local.name));
+                    ui.horizontal(|ui| {
+                        if local.opening.is_some() {
+                            ui.spinner();
+                        } else {
+                            local_toggle = ui.button(if app.playing() { "Pause" } else { "Resume" }).clicked();
+                        }
+                        local_stop = ui.button("Stop").clicked();
+                    });
+                    if local.opening.is_none()
+                        && let Some(duration) = app.audio.status.duration()
+                    {
+                        let mut secs = app.audio.status.position().as_secs_f32().min(duration.as_secs_f32());
+                        if ui.add(egui::Slider::new(&mut secs, 0.0..=duration.as_secs_f32()).text("seconds")).changed() {
+                            local_seek = Some(std::time::Duration::from_secs_f32(secs));
+                        }
+                    }
+                }
                 if ui.add_enabled(app.local_editor.file_picker.is_none(), egui::Button::new("Add audio files")).clicked() {
                     pick_local_files(&mut app.local_editor, ui.ctx());
                 }
@@ -1003,6 +1145,9 @@ pub(super) fn panel(app: &mut App, ui: &mut egui::Ui) {
                     ui.push_id(index, |ui| {
                         ui.horizontal_wrapped(|ui| {
                             ui.label(file.name());
+                            if ui.add_enabled(can_play_local, egui::Button::new("Play")).clicked() {
+                                local_start = Some(file.clone());
+                            }
                             if ui.button("Remove reference").clicked() {
                                 change = Some(Change::RemoveFile(index));
                             }
@@ -1057,6 +1202,10 @@ pub(super) fn panel(app: &mut App, ui: &mut egui::Ui) {
             });
         }
     });
+    if local_stop { stop_local(app); }
+    if local_toggle { toggle_local(app); }
+    if let Some(at) = local_seek { app.audio.send(crate::audio::AudioCmd::Seek(at)); }
+    if let Some(file) = local_start { begin_local(app, file, ui.ctx()); }
     if cancel {
         app.local_import_pending = None;
         app.toast("Import cancelled");
