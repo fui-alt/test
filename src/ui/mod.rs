@@ -1902,7 +1902,8 @@ impl eframe::App for App {
     }
 
     fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
-        pace::frame(ctx);
+        // Use current viewport state, not the previous frame's visibility.
+        pace::frame(ctx, self.in_tray || ctx.input(|i| i.viewport().minimized == Some(true)));
         // Before anything is timed this frame: toasts and the recognize window expire here.
         theme::set_anim_speed(ctx, self.anim_speed);
         self.lyric_view.release_hidden(ctx.cumulative_pass_nr());

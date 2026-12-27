@@ -13,6 +13,7 @@ struct Pace {
     last: Instant,
     gap: Option<Duration>,
     gap_checked: Instant,
+    was_hidden: bool,
     window: Instant,
     frames: u32,
     worst: Duration,
@@ -28,7 +29,7 @@ struct Pace {
 /// Dev hooks: YTM_FPS=<hz> holds each frame to exactly 1/<hz> s instead, as vsync does
 /// on a visible window of that refresh rate (test windows sit off-screen, where Windows
 /// gives them ~21 fps); YTM_FPS_LOG logs the rate reached every 5 s.
-pub(super) fn frame(ctx: &egui::Context) {
+pub(super) fn frame(ctx: &egui::Context, hidden: bool) {
     // A second pass in the same frame is no new frame.
     if ctx.current_pass_index() > 0 {
         return;
@@ -41,12 +42,21 @@ pub(super) fn frame(ctx: &egui::Context) {
     };
     let mut st = STATE.lock().unwrap();
     let now = Instant::now();
-    let p = st.get_or_insert_with(|| Pace { last: now, gap: gap(), gap_checked: now, window: now, frames: 0, worst: Duration::ZERO });
-    // The window may have moved to a screen with another refresh rate.
-    if now - p.gap_checked >= Duration::from_secs(1) {
+    let p = st.get_or_insert_with(|| Pace {
+        last: now,
+        // No monitor query for an app launched directly into the tray. Keep a
+        // conservative cap until its first visible frame (unless testing a rate).
+        gap: if hidden && dev_hz.is_none() { Some(Duration::from_millis(15)) } else { gap() },
+        gap_checked: now, was_hidden: hidden, window: now, frames: 0, worst: Duration::ZERO,
+    });
+    // The window may have moved to a screen with another refresh rate. While
+    // hidden, retain the last cap without querying display settings every second.
+    // Refresh immediately when shown again, even within the same second.
+    if refresh_due(hidden, p.was_hidden, now - p.gap_checked) {
         p.gap = gap();
         p.gap_checked = now;
     }
+    p.was_hidden = hidden;
     if let Some(next) = p.gap.map(|g| p.last + g)
         && next > now
     {
@@ -67,10 +77,29 @@ pub(super) fn frame(ctx: &egui::Context) {
     }
 }
 
+fn refresh_due(hidden: bool, was_hidden: bool, elapsed: Duration) -> bool {
+    !hidden && (was_hidden || elapsed >= Duration::from_secs(1))
+}
+
 /// Asks for the next frame `gap` after this one began. A delay given to egui counts from
 /// the moment it's asked, partway through the frame, so a whole frame's work and the
 /// drawing would add to it and miss the screen's refresh.
 pub(super) fn repaint_after(ctx: &egui::Context, gap: Duration) {
     let began = STATE.lock().unwrap().as_ref().map_or_else(Instant::now, |p| p.last);
     ctx.request_repaint_after(gap.saturating_sub(began.elapsed()));
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn monitor_refresh_suspends_while_hidden_and_resumes_on_show() {
+        assert!(!refresh_due(true, false, Duration::from_secs(1)));
+        assert!(!refresh_due(true, true, Duration::from_secs(3600)));
+        assert!(refresh_due(false, true, Duration::ZERO));
+        assert!(!refresh_due(false, false, Duration::from_millis(999)));
+        assert!(refresh_due(false, false, Duration::from_secs(1)));
+    }
 }
