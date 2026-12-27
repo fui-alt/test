@@ -800,6 +800,7 @@ pub struct App {
     /// Playback speed: whether it's on (saved, and it puts a button in the player bar),
     /// and the speed (not saved: 1× each launch).
     tempo_on: bool,
+    tempo_sent: Option<playback::TempoState>,
     speed: f32,
     /// Speed changes the tempo only, not the pitch (saved; on unless switched off).
     keep_pitch: bool,
@@ -1337,6 +1338,7 @@ impl App {
                 balance: get("balance").and_then(|v| v.parse::<i8>().ok()).unwrap_or(0).clamp(-100, 100),
             },
             tempo_on: get("tempo").is_some_and(|v| v == "1"),
+            tempo_sent: None,
             speed: 1.0,
             keep_pitch: get("keep_pitch").is_none_or(|v| v == "1"),
             transpose: 0,

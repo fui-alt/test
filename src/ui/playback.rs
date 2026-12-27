@@ -14,6 +14,37 @@ use crate::model::Track;
 use super::queue::QueueFill;
 use super::{App, PlayingAs, Repeat, Session, Sleep, StagedNext, jam, lyric_prefs, widgets};
 
+/// Effective DSP parameters last published by the UI. The audio callback reads
+/// these atomics continuously; unchanged frames need not write their cache lines.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) struct TempoState {
+    speed: f32,
+    keep_pitch: bool,
+    pitch: i32,
+    reverb: u8,
+    room: crate::audio::reverb::RoomSize,
+}
+
+impl TempoState {
+    fn effective(normal: bool, speed: f32, keep_pitch: bool, pitch: i32, reverb: u8, room: crate::audio::reverb::RoomSize) -> Self {
+        Self {
+            speed: if normal { 1.0 } else { speed },
+            keep_pitch,
+            pitch: if normal { 0 } else { pitch },
+            reverb: if normal { 0 } else { reverb },
+            room,
+        }
+    }
+
+    fn changed(self, last: &mut Option<Self>) -> bool {
+        if *last == Some(self) {
+            return false;
+        }
+        *last = Some(self);
+        true
+    }
+}
+
 enum Start {
     Usual,
     Swap,
@@ -666,10 +697,13 @@ impl App {
         if !normal {
             self.transpose = self.transpose.max(crate::audio::tempo::lowest_semitones(self.speed, self.keep_pitch));
         }
-        self.audio.set_speed(if normal { 1.0 } else { self.speed });
-        self.audio.set_keep_pitch(self.keep_pitch);
-        self.audio.set_pitch(if normal { 0 } else { self.transpose });
-        self.audio.set_reverb(if normal { 0 } else { self.reverb }, self.reverb_room);
+        let state = TempoState::effective(normal, self.speed, self.keep_pitch, self.transpose, self.reverb, self.reverb_room);
+        if state.changed(&mut self.tempo_sent) {
+            self.audio.set_speed(state.speed);
+            self.audio.set_keep_pitch(state.keep_pitch);
+            self.audio.set_pitch(state.pitch);
+            self.audio.set_reverb(state.reverb, state.room);
+        }
     }
 
     /// Speed, transpose or reverb moved off normal.
@@ -1096,6 +1130,28 @@ fn shifted(at: Duration, ms: i64) -> Duration {
 #[cfg(test)]
 mod gapless_event_tests {
     use super::{StagedNext, Track, gapless_allowed, take_staged_generation};
+
+    #[test]
+    fn tempo_parameters_publish_only_on_effective_changes() {
+        use super::TempoState;
+        use crate::audio::reverb::RoomSize;
+        let mut last = None;
+        let normal = TempoState::effective(true, 1.5, true, 3, 50, RoomSize::Room);
+        assert!(normal.changed(&mut last));
+        assert_eq!(normal.speed, 1.0);
+        assert_eq!(normal.pitch, 0);
+        assert_eq!(normal.reverb, 0);
+        for _ in 0..1000 {
+            assert!(!normal.changed(&mut last));
+        }
+        assert!(!TempoState::effective(true, 2.0, true, -3, 20, RoomSize::Room).changed(&mut last));
+        let active = TempoState::effective(false, 1.5, true, 3, 50, RoomSize::Room);
+        assert!(active.changed(&mut last));
+        assert!(!active.changed(&mut last));
+        assert!(TempoState::effective(false, 1.5, false, 3, 50, RoomSize::Room).changed(&mut last));
+        assert!(TempoState::effective(false, 1.5, false, 3, 50, RoomSize::Hall).changed(&mut last));
+        assert!(normal.changed(&mut last));
+    }
 
     #[test]
     fn enabling_ab_loop_disallows_gapless_staging_and_handoff() {
