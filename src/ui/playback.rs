@@ -45,6 +45,10 @@ impl TempoState {
     }
 }
 
+fn extras_requested(last: Option<&(String, String, String)>, id: &str, source: &str, target: &str) -> bool {
+    last.is_some_and(|(i, s, t)| (i.as_str(), s.as_str(), t.as_str()) == (id, source, target))
+}
+
 enum Start {
     Usual,
     Swap,
@@ -75,23 +79,26 @@ impl App {
         }
         let Some(l) = self.lyric_choice() else { return };
         let Some((id, _)) = &self.lyrics else { return };
-        let target = self.lyric_prefs.target.clone();
-        let want = (id.clone(), l.provider.key().to_owned(), target.clone());
-        if self.extras_asked.as_ref() == Some(&want) {
+        let target = self.lyric_prefs.target.as_str();
+        let source = l.provider.key();
+        // This runs even on animation frames. Compare borrowed strings first;
+        // the usual already-requested path needs no string allocations.
+        if extras_requested(self.extras_asked.as_ref(), id, source, target) {
             return;
         }
+        let want = (id.clone(), source.to_owned(), target.to_owned());
         let needs = l.lines.iter().any(|x| {
             !x.instrumental
                 && !x.text.trim().is_empty()
                 && ((self.show_roman && x.romanization.is_none() && crate::translate::non_latin(&x.text))
-                    || (self.show_trans && lyric_prefs::shipped_translation(x, &target).is_none()))
+                    || (self.show_trans && lyric_prefs::shipped_translation(x, target).is_none()))
         });
         let req = needs.then(|| Req::LyricsExtras {
             video_id: id.clone(),
-            source: l.provider.key().to_owned(),
+            source: source.to_owned(),
             lines: l.lines.iter().map(|x| if x.instrumental { String::new() } else { x.text.clone() }).collect(),
             lang: l.language.clone(),
-            target,
+            target: target.to_owned(),
         });
         self.extras_asked = Some(want);
         if let Some(r) = req {
@@ -1130,6 +1137,17 @@ fn shifted(at: Duration, ms: i64) -> Duration {
 #[cfg(test)]
 mod gapless_event_tests {
     use super::{StagedNext, Track, gapless_allowed, take_staged_generation};
+
+    #[test]
+    fn lyrics_extras_key_checks_song_provider_and_target_without_cloning() {
+        use super::extras_requested;
+        let key = ("song".to_owned(), "provider".to_owned(), "vi".to_owned());
+        assert!(!extras_requested(None, "song", "provider", "vi"));
+        assert!(extras_requested(Some(&key), "song", "provider", "vi"));
+        assert!(!extras_requested(Some(&key), "other", "provider", "vi"));
+        assert!(!extras_requested(Some(&key), "song", "other", "vi"));
+        assert!(!extras_requested(Some(&key), "song", "provider", "en"));
+    }
 
     #[test]
     fn tempo_parameters_publish_only_on_effective_changes() {
