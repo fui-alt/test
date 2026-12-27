@@ -372,13 +372,22 @@ impl Discord {
     }
 }
 
+/// A settled presence needs no periodic wake: only pending delivery retries.
+fn receive_presence<T>(rx: &Receiver<T>, dirty: bool, retry: Duration) -> Result<T, RecvTimeoutError> {
+    if dirty {
+        rx.recv_timeout(retry)
+    } else {
+        rx.recv().map_err(|_| RecvTimeoutError::Disconnected)
+    }
+}
+
 fn run(id: &str, rx: Receiver<Option<Card>>) {
     let mut client: Option<DiscordIpcClient> = None;
     let mut want: Option<Card> = None;
     let mut dirty = false;
     let mut next_try = Instant::now();
     loop {
-        match rx.recv_timeout(RETRY) {
+        match receive_presence(&rx, dirty, RETRY) {
             Ok(p) => {
                 // Let a burst (skip, skip, seek) settle, then send only the last state.
                 std::thread::sleep(Duration::from_millis(400));
@@ -492,6 +501,23 @@ fn field(s: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn presence_waits_for_events_when_clean_and_times_out_only_for_retry() {
+        use super::{receive_presence, Duration, RecvTimeoutError};
+        let (tx, rx) = crossbeam_channel::unbounded();
+        assert_eq!(receive_presence::<u8>(&rx, true, Duration::ZERO), Err(RecvTimeoutError::Timeout));
+        let (done, result) = crossbeam_channel::bounded(1);
+        let thread = std::thread::spawn(move || {
+            done.send(receive_presence(&rx, false, Duration::ZERO)).unwrap();
+        });
+        tx.send(42).unwrap();
+        assert_eq!(result.recv_timeout(Duration::from_secs(2)).unwrap(), Ok(42));
+        thread.join().unwrap();
+        let (tx, rx) = crossbeam_channel::unbounded::<u8>();
+        drop(tx);
+        assert_eq!(receive_presence(&rx, false, Duration::ZERO), Err(RecvTimeoutError::Disconnected));
+    }
+
     use super::*;
 
     fn song() -> Presence {
