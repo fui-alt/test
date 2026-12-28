@@ -9,14 +9,14 @@
 
 use std::path::Path;
 
-const SERVICE: &str = "ytm-rs";
+const SERVICE: &str = "ytm-rs-fork";
 
 /// The credential names for `name`, scoped to the data folder when it isn't the
 /// default one (`YTM_DATA_DIR` dev profiles, tests), so those never share or touch
 /// the real sign-ins.
 fn key(name: &str, data_dir: &Path) -> String {
-    let default = directories::ProjectDirs::from("", "", "ytm-rs").map(|d| d.data_dir().to_path_buf());
-    if default.as_deref() == Some(data_dir) {
+    let default = crate::default_data_dir();
+    if default == data_dir {
         name.to_owned()
     } else {
         format!("{name} ({})", data_dir.display())
@@ -52,9 +52,13 @@ mod store {
 
     pub fn get(key: &str) -> anyhow::Result<Option<Vec<u8>>> {
         let _one = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        read_parts(|part| entry(key, part)?.get_secret())
+    }
+
+    fn read_parts(mut read: impl FnMut(usize) -> keyring::Result<Vec<u8>>) -> anyhow::Result<Option<Vec<u8>>> {
         let mut out = Vec::new();
         for part in 0.. {
-            match entry(key, part)?.get_secret() {
+            match read(part) {
                 Ok(bytes) => {
                     let full = bytes.len() == CHUNK;
                     out.extend(bytes);
@@ -63,11 +67,46 @@ mod store {
                     }
                 }
                 Err(keyring::Error::NoEntry) if part == 0 => return Ok(None),
+                // Windows writers always append a terminator for exact-size chunks.
+                // A missing continuation must not be returned as a valid partial secret.
+                #[cfg(windows)]
+                Err(keyring::Error::NoEntry) => anyhow::bail!("incomplete credential"),
+                #[cfg(not(windows))]
                 Err(keyring::Error::NoEntry) => break,
                 Err(e) => return Err(e.into()),
             }
         }
         Ok(Some(out))
+    }
+
+    // Keep the intentional deletion and subsequent read in the same critical
+    // section as normal credential operations, even when tests run in parallel.
+    #[cfg(all(test, windows))]
+    pub fn tests_remove_and_read(key: &str) -> anyhow::Result<Option<Vec<u8>>> {
+        let _one = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        entry(key, 1).unwrap().delete_credential().unwrap();
+        read_parts(|part| entry(key, part)?.get_secret())
+    }
+
+    #[cfg(all(test, windows))]
+    #[test]
+    fn chunk_reader_rejects_missing_continuation_without_os_store() {
+        let missing = read_parts(|part| if part == 0 {
+            Ok(vec![7; CHUNK])
+        } else {
+            Err(keyring::Error::NoEntry)
+        });
+        assert!(missing.is_err());
+        assert!(read_parts(|_| Err(keyring::Error::NoEntry)).unwrap().is_none());
+        for last in [Vec::new(), vec![8]] {
+            let expected = [vec![7; CHUNK], last.clone()].concat();
+            let actual = read_parts(|part| match part {
+                0 => Ok(vec![7; CHUNK]),
+                1 => Ok(last.clone()),
+                _ => Err(keyring::Error::NoEntry),
+            }).unwrap();
+            assert_eq!(actual, Some(expected));
+        }
     }
 
     pub fn set(key: &str, secret: &[u8]) -> anyhow::Result<()> {
@@ -80,10 +119,95 @@ mod store {
         if (WRITE_CHUNK == CHUNK && secret.len().is_multiple_of(CHUNK)) || secret.is_empty() {
             parts.push(&[]);
         }
-        for (i, part) in parts.iter().enumerate() {
-            entry(key, i)?.set_secret(part)?;
+        #[cfg(windows)]
+        {
+            replace_parts(&parts, |i| {
+                match entry(key, i)?.get_secret() {
+                    Ok(bytes) => Ok(Some(bytes)),
+                    Err(keyring::Error::NoEntry) => Ok(None),
+                    Err(e) => Err(e.into()),
+                }
+            }, |i, value| {
+                let e = entry(key, i)?;
+                match value {
+                    Some(bytes) => Ok(e.set_secret(bytes)?),
+                    None => match e.delete_credential() {
+                        Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+                        Err(err) => Err(err.into()),
+                    },
+                }
+            })
         }
-        delete_from(key, parts.len())
+        #[cfg(not(windows))]
+        {
+            for (i, part) in parts.iter().enumerate() {
+                entry(key, i)?.set_secret(part)?;
+            }
+            delete_from(key, parts.len())
+        }
+    }
+
+
+    // Snapshot all affected entries before changing any of them. Restore even the
+    // failing entry, since a backend may report an error after modifying it.
+    // This handles returned errors, not process termination or power loss.
+    #[cfg(windows)]
+    fn replace_parts(
+        parts: &[&[u8]],
+        mut read: impl FnMut(usize) -> anyhow::Result<Option<Vec<u8>>>,
+        mut write: impl FnMut(usize, Option<&[u8]>) -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        let mut previous = Vec::new();
+        for i in 0.. {
+            let value = read(i)?;
+            let absent = value.is_none();
+            if absent && i >= parts.len() {
+                break;
+            }
+            previous.push(value);
+        }
+        for i in 0..previous.len() {
+            if let Err(error) = write(i, parts.get(i).copied()) {
+                let mut rollback_failed = false;
+                for j in (0..=i).rev() {
+                    if write(j, previous[j].as_deref()).is_err() {
+                        rollback_failed = true;
+                    }
+                }
+                if rollback_failed {
+                    anyhow::bail!("credential write and rollback failed");
+                }
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(all(test, windows))]
+    #[test]
+    fn failed_chunk_write_restores_previous_entries() {
+        use std::cell::{Cell, RefCell};
+        for old in [vec![], vec![vec![1; 2560], vec![2; 2560], vec![3]], vec![vec![4]]] {
+            let new: &[&[u8]] = &[&[5; 2560], &[6]];
+            for fail in 0..old.len().max(new.len()) {
+                let original: std::collections::BTreeMap<usize, Vec<u8>> =
+                    old.iter().cloned().enumerate().collect();
+                let entries = RefCell::new(original.clone());
+                let failed = Cell::new(false);
+                let result = replace_parts(new, |i| Ok(entries.borrow().get(&i).cloned()), |i, value| {
+                    match value {
+                        Some(bytes) => { entries.borrow_mut().insert(i, bytes.to_vec()); }
+                        None => { entries.borrow_mut().remove(&i); }
+                    }
+                    if i == fail && !failed.replace(true) {
+                        anyhow::bail!("injected write failure");
+                    }
+                    Ok(())
+                });
+                assert!(result.is_err());
+                assert_eq!(*entries.borrow(), original);
+            }
+        }
     }
 
     pub fn delete(key: &str) -> anyhow::Result<()> {
@@ -187,7 +311,7 @@ mod either {
             match super::store::get(key) {
                 Ok(Some(s)) => return Ok(Some(s)),
                 Ok(None) => {}
-                Err(e) => log::debug!("credential store unavailable: {e:#}"),
+                Err(_) => log::debug!("credential store unavailable"),
             }
         }
         super::file::get(key, dir)
@@ -199,7 +323,7 @@ mod either {
             match super::store::set(key, secret) {
                 // Saved in the keyring: drop any copy an earlier run left in a file.
                 Ok(()) => return super::file::delete(key, dir),
-                Err(e) => log::info!("no credential store, keeping {key:?} in a file: {e:#}"),
+                Err(_) => log::info!("no credential store, keeping credential in a file"),
             }
         }
         super::file::set(key, dir, secret)
@@ -208,9 +332,9 @@ mod either {
     pub fn delete(key: &str, dir: &Path) -> anyhow::Result<()> {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         if use_store()
-            && let Err(e) = super::store::delete(key)
+            && super::store::delete(key).is_err()
         {
-            log::debug!("credential store unavailable: {e:#}");
+            log::debug!("credential store unavailable");
         }
         super::file::delete(key, dir)
     }
@@ -237,8 +361,8 @@ mod backend {
 
 /// The secret saved under `name`, if any.
 pub fn get(name: &str, data_dir: &Path) -> Option<Vec<u8>> {
-    backend::get(&key(name, data_dir), data_dir).unwrap_or_else(|e| {
-        log::warn!("couldn't read {name} from the credential store: {e:#}");
+    backend::get(&key(name, data_dir), data_dir).unwrap_or_else(|_| {
+        log::warn!("couldn't read credential from the credential store");
         None
     })
 }
@@ -247,14 +371,90 @@ pub fn set(name: &str, data_dir: &Path, secret: &[u8]) -> anyhow::Result<()> {
     backend::set(&key(name, data_dir), data_dir, secret)
 }
 
+pub fn delete_checked(name: &str, data_dir: &Path) -> anyhow::Result<()> {
+    let key = key(name, data_dir);
+    backend::delete(&key, data_dir)?;
+    anyhow::ensure!(backend::get(&key, data_dir)?.is_none(), "credential was not removed");
+    Ok(())
+}
+
 pub fn delete(name: &str, data_dir: &Path) {
-    if let Err(e) = backend::delete(&key(name, data_dir), data_dir) {
-        log::warn!("couldn't delete {name} from the credential store: {e:#}");
+    if delete_checked(name, data_dir).is_err() {
+        log::warn!("couldn't delete credential from the credential store");
     }
+}
+
+// Keep the expected binary digest apart from the executable, in the profile's
+// credential store. Only record it after the upstream download was verified.
+pub fn remember_binary(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
+    use sha2::{Digest, Sha256};
+    let dir = path.parent().ok_or_else(|| anyhow::anyhow!("missing executable directory"))?;
+    let name = path.file_name().and_then(|n| n.to_str()).ok_or_else(|| anyhow::anyhow!("invalid executable name"))?;
+    let digest = Sha256::digest(bytes);
+    set(&format!("verified-binary:{name}"), dir, &digest)
+}
+
+pub fn verified_binary(path: &Path) -> bool {
+    let Some(dir) = path.parent() else { return false };
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else { return false };
+    let Some(expected) = get(&format!("verified-binary:{name}"), dir) else { return false };
+    binary_matches(path, &expected)
+}
+
+fn binary_matches(path: &Path, expected: &[u8]) -> bool {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    if expected.len() != 32 || !std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_file()) {
+        return false;
+    }
+    let Ok(mut file) = std::fs::File::open(path) else { return false };
+    let mut hasher = Sha256::new();
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        match file.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(n) => hasher.update(&buffer[..n]),
+            Err(_) => return false,
+        }
+    }
+    &hasher.finalize()[..] == expected
+}
+
+#[cfg(test)]
+#[test]
+fn binary_integrity_rejects_changed_or_missing_files() {
+    use sha2::{Digest, Sha256};
+    let path = std::env::temp_dir().join(format!("ytm-rs-fork-integrity-{}", uuid::Uuid::new_v4()));
+    let hash = Sha256::digest(b"fixture");
+    assert!(!binary_matches(&path, &hash));
+    std::fs::write(&path, b"fixture").unwrap();
+    assert!(binary_matches(&path, &hash));
+    assert!(!binary_matches(&path, b""));
+    std::fs::write(&path, b"modified").unwrap();
+    assert!(!binary_matches(&path, &hash));
+    std::fs::remove_file(path).unwrap();
 }
 
 #[cfg(all(test, windows))]
 mod tests {
+    #[test]
+    fn fork_credential_namespace_is_distinct() {
+        assert_eq!(super::SERVICE, "ytm-rs-fork");
+        assert_ne!(super::SERVICE, "ytm-rs");
+        let default = crate::default_data_dir();
+        assert_eq!(super::key("google", &default), "google");
+        assert_ne!(super::key("google", &default.join("another-profile")), "google");
+    }
+
+    #[test]
+    fn missing_windows_continuation_is_rejected() {
+        let key = &format!("ytm-rs vault incomplete test {}", uuid::Uuid::new_v4());
+        super::store::set(key, &vec![7u8; 2561]).unwrap();
+        let result = super::store::tests_remove_and_read(key);
+        super::store::delete(key).unwrap();
+        assert!(result.is_err(), "partial credential must not be returned");
+    }
+
     #[test]
     fn round_trip_across_chunks() {
         let key = &format!("ytm-rs vault test {}", std::process::id());

@@ -27,6 +27,21 @@ pub struct Extras {
     pub trans: Vec<Option<String>>,
 }
 
+#[derive(Serialize, Deserialize)]
+struct CachedExtras {
+    lines: Vec<String>,
+    lang: Option<String>,
+    target: String,
+    extras: Extras,
+}
+
+impl CachedExtras {
+    fn matches(&self, lines: &[String], lang: Option<&str>, target: &str) -> bool {
+        self.lines == lines && self.lang.as_deref() == lang && self.target == target
+            && self.extras.roman.len() == lines.len() && self.extras.trans.len() == lines.len()
+    }
+}
+
 pub struct Client {
     http: reqwest::Client,
     dir: PathBuf,
@@ -41,10 +56,10 @@ impl Client {
     /// `cache_key` names the song and source; `lang` is the language the lyrics say they're in.
     pub async fn extras(&self, cache_key: &str, lines: &[String], lang: Option<&str>, target: &str) -> Option<Extras> {
         let file = self.dir.join(format!("{}.json", safe_name(&format!("{cache_key}_{target}"))));
-        if let Some(e) = std::fs::read(&file).ok().and_then(|b| serde_json::from_slice::<Extras>(&b).ok())
-            && e.roman.len() == lines.len()
+        if let Some(e) = std::fs::read(&file).ok().and_then(|b| serde_json::from_slice::<CachedExtras>(&b).ok())
+            && e.matches(lines, lang, target)
         {
-            return Some(e);
+            return Some(e.extras);
         }
         // Distinct non-empty lines only; choruses repeat.
         let mut uniq: Vec<&str> = Vec::new();
@@ -114,7 +129,10 @@ impl Client {
         let e = Extras { roman: lines.iter().map(|l| pick(&roman, l)).collect(), trans: lines.iter().map(|l| pick(&trans, l)).collect() };
         if complete {
             let _ = std::fs::create_dir_all(&self.dir);
-            let _ = std::fs::write(&file, serde_json::to_vec(&e).unwrap_or_default());
+            let cached = CachedExtras { lines: lines.to_vec(), lang: lang.map(str::to_owned), target: target.to_owned(), extras: e.clone() };
+            if let Ok(bytes) = serde_json::to_vec(&cached) {
+                let _ = std::fs::write(&file, bytes);
+            }
         }
         Some(e)
     }
@@ -188,7 +206,8 @@ impl Client {
                 anyhow::bail!("translation failed to split: expected {}, got 1", lines.len());
             }
         }
-        Ok((0..lines.len()).map(|i| out.get(i).map(|s| s.trim().to_owned()).filter(|s| !s.is_empty())).collect())
+        anyhow::ensure!(out.len() == lines.len(), "translation line count mismatch: expected {}, got {}", lines.len(), out.len());
+        Ok(out.into_iter().map(|s| Some(s.trim().to_owned()).filter(|s| !s.is_empty())).collect())
     }
 }
 
@@ -255,4 +274,24 @@ pub fn script_language(s: &str) -> Option<&'static str> {
 /// Whether a line has letters outside the Latin script (kana, hangul, Cyrillic, ...).
 pub fn non_latin(s: &str) -> bool {
     s.chars().any(|c| c.is_alphabetic() && !matches!(c as u32, 0..=0x024F | 0x1E00..=0x1EFF | 0x2C60..=0x2C7F | 0xA720..=0xA7FF | 0xFF21..=0xFF5A))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cached_translation_requires_matching_text_language_and_shape() {
+        let lines = vec!["original".to_owned()];
+        let mut cached = CachedExtras {
+            lines: lines.clone(), lang: Some("vi".to_owned()), target: "en".to_owned(),
+            extras: Extras { roman: vec![None], trans: vec![None] },
+        };
+        assert!(cached.matches(&lines, Some("vi"), "en"));
+        assert!(!cached.matches(&["different".to_owned()], Some("vi"), "en"));
+        assert!(!cached.matches(&lines, None, "en"));
+        assert!(!cached.matches(&lines, Some("vi"), "fr"));
+        cached.extras.trans.clear();
+        assert!(!cached.matches(&lines, Some("vi"), "en"));
+    }
 }

@@ -188,12 +188,28 @@ fn build_for(n: u32) -> reqwest::Client {
         _ => apply(reqwest::Client::builder()),
     };
     b.connect_timeout(Duration::from_secs(if active().resolve().is_some() { 15 } else { 5 }))
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.url().scheme() != "https" {
+                return attempt.stop();
+            }
+            // Never forward account-scoped custom headers across origins.
+            if let Some(first) = attempt.previous().first()
+                && matches!(first.host_str(), Some("accounts.google.com" | "accounts.youtube.com" | "music.youtube.com" | "www.youtube.com" | "youtube.com" | "upload.youtube.com"))
+                && first.origin() != attempt.url().origin()
+            {
+                return attempt.stop();
+            }
+            if attempt.previous().len() >= 10 {
+                return attempt.error("too many redirects");
+            }
+            attempt.follow()
+        }))
         .pool_idle_timeout(Duration::from_secs(30))
         // A server that stops sending mid-response; streams have their own, tighter check.
         .read_timeout(Duration::from_secs(30))
         .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0 Safari/537.36")
         .build()
-        .unwrap_or_default()
+        .expect("could not initialize the protected HTTP client")
 }
 
 /// Whether the proxy can be asked for another exit: a SOCKS proxy without a sign-in
@@ -341,27 +357,24 @@ async fn relay_one(client: &mut TcpStream) -> anyhow::Result<()> {
 /// custom proxy, or none at all, needs saying. (Chromium takes no password here: an
 /// authenticated proxy asks for it in the window.) WebKitGTK goes by the desktop's
 /// proxy settings, which outside GNOME and KDE are usually none: it's told whichever
-/// proxy is in effect. `unbound`: no device-bound sessions (see `login::run`).
-pub fn webview(b: wry::WebViewBuilder<'_>, unbound: bool) -> wry::WebViewBuilder<'_> {
+/// proxy is in effect. The legacy `unbound` argument is ignored; browser session protection stays enabled.
+pub fn webview(b: wry::WebViewBuilder<'_>, _unbound: bool) -> wry::WebViewBuilder<'_> {
     #[cfg(windows)]
-    {
+    let b = {
         use wry::WebViewBuilderExtWindows;
         // wry's own defaults, which these arguments replace.
-        const DEFAULT: &str = "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection";
-        let features = if unbound { format!("{DEFAULT},DeviceBoundSessions,EnableBoundSessionCredentials") } else { DEFAULT.to_owned() };
+        const DEFAULT: &str = "--disable-features=msWebOOUI,msPdfOOUI";
+        let features = DEFAULT.to_owned();
         match (active(), active().resolve()) {
-            (Setting::Off, _) => return b.with_additional_browser_args(format!("{features} --no-proxy-server")),
+            (Setting::Off, _) => b.with_additional_browser_args(format!("{features} --no-proxy-server")),
             (Setting::Custom(_), Some(p)) => {
                 let scheme = if p.scheme().starts_with("socks") { "socks5" } else { p.scheme() };
                 let (host, port) = (p.host_str().unwrap_or_default(), p.port_or_known_default().unwrap_or(8080));
-                return b.with_additional_browser_args(format!("{features} --proxy-server={scheme}://{host}:{port}"));
+                b.with_additional_browser_args(format!("{features} --proxy-server={scheme}://{host}:{port}"))
             }
-            _ if unbound => return b.with_additional_browser_args(features),
-            _ => {}
+            _ => b.with_additional_browser_args(features),
         }
-    }
-    #[cfg(not(windows))]
-    let _ = unbound;
+    };
     #[cfg(target_os = "linux")]
     if let Some(p) = webkit_proxy() {
         let endpoint = wry::ProxyEndpoint { host: p.host_str().unwrap_or_default().to_owned(), port: p.port_or_known_default().unwrap_or(8080).to_string() };

@@ -27,6 +27,7 @@ mod notes;
 mod presence;
 mod nowplaying;
 mod offline_playlists;
+mod local_library;
 mod pace;
 mod pages;
 mod palette;
@@ -580,6 +581,14 @@ pub struct App {
     /// How many of this session's saves `downloads` has (`downloads::saved_since`).
     downloads_seen: usize,
     offline_playlists: offline_playlists::Snapshots,
+    // Explicitly imported music metadata, separate from the account's cache.
+    local_library: Option<local_library::Library>,
+    local_import_url: String,
+    local_import_round: u64,
+    local_import_pending: Option<(u64, u64)>,
+    local_library_search: String,
+    local_batch: local_library::Batch,
+    local_editor: local_library::Editor,
     offline_playlist_scope: Option<(String, String)>,
     offline_playlist: Option<String>,
     offline_play_pending: Option<offline_playlists::PendingPlay>,
@@ -791,6 +800,7 @@ pub struct App {
     /// Playback speed: whether it's on (saved, and it puts a button in the player bar),
     /// and the speed (not saved: 1× each launch).
     tempo_on: bool,
+    tempo_sent: Option<playback::TempoState>,
     speed: f32,
     /// Speed changes the tempo only, not the pitch (saved; on unless switched off).
     keep_pitch: bool,
@@ -1016,6 +1026,7 @@ impl App {
         let discord_enabled = get("discord_enabled").is_none_or(|v| v == "1");
         let remote_enabled = get("remote_enabled").is_some_and(|v| v == "1");
         let app_icon = crate::appicon::load(backend.data_dir());
+        let local_library = local_library::Library::load(backend.data_dir()).ok();
         let offline_playlist_scope = backend.playlist_cache_scope();
         let offline_playlists = offline_playlists::Snapshots::load(backend.data_dir(), offline_playlist_scope.as_ref());
         let wgpu_renderer = crate::renderer::load(backend.data_dir()) == crate::renderer::Renderer::Wgpu;
@@ -1138,6 +1149,13 @@ impl App {
             uploads: None,
             downloads: None,
             downloads_seen: 0,
+            local_library,
+            local_import_url: String::new(),
+            local_import_round: 0,
+            local_import_pending: None,
+            local_library_search: String::new(),
+            local_batch: Default::default(),
+            local_editor: Default::default(),
             offline_playlists,
             offline_playlist_scope,
             offline_playlist: None,
@@ -1320,6 +1338,7 @@ impl App {
                 balance: get("balance").and_then(|v| v.parse::<i8>().ok()).unwrap_or(0).clamp(-100, 100),
             },
             tempo_on: get("tempo").is_some_and(|v| v == "1"),
+            tempo_sent: None,
             speed: 1.0,
             keep_pitch: get("keep_pitch").is_none_or(|v| v == "1"),
             transpose: 0,
@@ -1883,7 +1902,8 @@ impl eframe::App for App {
     }
 
     fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
-        pace::frame(ctx);
+        // Use current viewport state, not the previous frame's visibility.
+        pace::frame(ctx, self.in_tray || ctx.input(|i| i.viewport().minimized == Some(true)));
         // Before anything is timed this frame: toasts and the recognize window expire here.
         theme::set_anim_speed(ctx, self.anim_speed);
         self.lyric_view.release_hidden(ctx.cumulative_pass_nr());
@@ -1896,6 +1916,8 @@ impl eframe::App for App {
         }
         self.sync_look();
         self.pump(ctx, now);
+        local_library::finish_file_selection(self);
+        local_library::poll_local(self);
         self.sync_sleep();
         self.sync_staged();
         // A sorted playlist that loads again in a while, for its new order.

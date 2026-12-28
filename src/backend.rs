@@ -56,6 +56,8 @@ pub enum Req {
     /// rather than all of it at the end.
     Playlist { id: String, load: u64, stream: bool },
     Library,
+    /// Read one selected music list for a local copy; never changes the source.
+    LocalPlaylist { id: String, round: u64, epoch: u64, cancel: Arc<AtomicBool> },
     History,
     /// Songs the account uploaded to YouTube Music.
     Uploads,
@@ -133,6 +135,7 @@ pub enum Req {
     Dislike { video_id: String, skip_generation: Option<u64> },
     RemoveRating { video_id: String, was_disliked: bool },
     CreatePlaylist { title: String, video_ids: Vec<String> },
+    CopyLocalPlaylist { title: String, video_ids: Vec<String>, epoch: u64, round: u64 },
     /// `cover`: its picture changed too.
     EditPlaylist { id: String, title: String, description: String, privacy: Option<String>, cover: Option<CoverChange> },
     /// Save one of your playlist's sort orders to it ([`PlaylistSort::actions`]).
@@ -175,6 +178,7 @@ impl Req {
             Req::Artist(_) | Req::ArtistReleases { .. } => crate::tr!("ui-artist"),
             Req::Playlist { .. } => crate::tr!("transfer-playlist"),
             Req::Library => crate::tr!("nav-library"),
+            Req::LocalPlaylist { .. } => "Local playlist import",
             Req::History => crate::tr!("nav-history"),
             Req::Uploads => crate::tr!("nav-uploads"),
             Req::Account => crate::tr!("settings-account"),
@@ -201,7 +205,7 @@ impl Req {
             Req::Like { .. } | Req::LikeMany { .. } | Req::UnlikeBoth { .. } => crate::tr!("ui-like"),
             Req::Dislike { .. } => crate::tr!("ui-dislike-song"),
             Req::RemoveRating { .. } => crate::tr!("backend-rating"),
-            Req::CreatePlaylist { .. } => crate::tr!("transfer-create-playlist"),
+            Req::CreatePlaylist { .. } | Req::CopyLocalPlaylist { .. } => crate::tr!("transfer-create-playlist"),
             Req::EditPlaylist { .. } => crate::tr!("dialog-edit-playlist"),
             Req::SortPlaylist { .. } => crate::tr!("ui-sort"),
             Req::AddToPlaylist { .. } | Req::PlaylistsWith(_) => crate::tr!("ui-add-playlist"),
@@ -234,6 +238,8 @@ pub enum LinkUse {
     Queue,
     /// Its song shows under the search box.
     Preview,
+    /// Explicit metadata-only import; the request number rejects cancelled answers.
+    LocalImport(u64),
 }
 
 /// What a link turned out to be.
@@ -521,6 +527,7 @@ pub enum Resp {
     Artist(ArtistPage),
     ArtistReleases { id: String, asked: std::time::Instant, shelf: usize, page: Option<ArtistReleasePage> },
     Library(Library),
+    LocalPlaylist { round: u64, found: Result<Box<Collection>, String> },
     History(Vec<Track>),
     Uploads(Vec<Track>),
     /// An upload was deleted: the uploads as they are now.
@@ -580,6 +587,7 @@ pub enum Resp {
     /// A subscribe or unsubscribe went through (`ok`), or didn't.
     Subscribed { channel_id: String, on: bool, ok: bool },
     PlaylistCreated { id: String, songs: usize },
+    LocalPlaylistCopied { round: u64, epoch: u64, id: Option<String>, complete: bool },
     PlaylistChanged { id: String, change: PlaylistChange },
     /// Songs (`video_ids`) weren't taken out of this playlist, though they've left it here
     /// already.
@@ -629,6 +637,7 @@ impl Resp {
                 | Resp::SearchIn(_)
                 | Resp::SearchMore { .. }
                 | Resp::Library(_)
+                | Resp::LocalPlaylist { .. }
                 | Resp::History(_)
                 | Resp::Uploads(_)
                 | Resp::Account { .. }
@@ -1097,6 +1106,74 @@ const EARLY_VIDEO_AFTER: std::time::Duration = std::time::Duration::from_millis(
 /// A prefetch has until the song before it ends.
 const PREFETCH_SONG_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
 
+// A session check may wait for a concurrent login. Compare only after acquiring
+// the transition lock and keep the guard through any destructive cleanup.
+async fn lock_session_epoch(
+    lock: &tokio::sync::Mutex<()>,
+    expected: u64,
+    current: impl FnOnce() -> u64,
+) -> Option<tokio::sync::MutexGuard<'_, ()>> {
+    let guard = lock.lock().await;
+    (current() == expected).then_some(guard)
+}
+
+// Preserve explicit failures and distinguish an unconfirmed mutation from success.
+async fn wait_for_settlement(
+    what: &str,
+    wait: std::time::Duration,
+    work: impl std::future::Future<Output = Option<Resp>>,
+) -> Option<Resp> {
+    match tokio::time::timeout(wait, work).await {
+        Ok(reply) => reply,
+        Err(_) => {
+            log::warn!("{what}: no confirmation before timeout; the change may have reached the server");
+            Some(Resp::Error(format!("{what}: change not confirmed before timeout; check the current state before retrying")))
+        }
+    }
+}
+
+#[cfg(test)]
+mod settlement_tests {
+    use super::{Resp, wait_for_settlement};
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn settlement_preserves_server_failure_and_reports_unconfirmed_timeout() {
+        let refused = Resp::DeleteFailed { error: "refused".into() };
+        let reply = wait_for_settlement("delete", Duration::from_secs(1), async { Some(refused) }).await;
+        assert!(matches!(reply, Some(Resp::DeleteFailed { error }) if error == "refused"));
+        let reply = wait_for_settlement("delete", Duration::ZERO, std::future::pending()).await;
+        assert!(matches!(reply, Some(Resp::Error(error)) if error.contains("not confirmed")));
+        assert!(wait_for_settlement("delete", Duration::from_secs(1), async { None }).await.is_none());
+    }
+}
+
+#[cfg(test)]
+mod session_change_tests {
+    use super::lock_session_epoch;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    #[tokio::test]
+    async fn stale_session_check_cannot_clean_up_after_a_new_login() {
+        let lock = tokio::sync::Mutex::new(());
+        let epoch = AtomicU64::new(1);
+        let login = lock.lock().await;
+        let (stale, ()) = tokio::join!(
+            lock_session_epoch(&lock, 1, || epoch.load(Ordering::Relaxed)),
+            async {
+                epoch.store(2, Ordering::Relaxed);
+                drop(login);
+            },
+        );
+        assert!(stale.is_none());
+        let current = lock_session_epoch(&lock, 2, || epoch.load(Ordering::Relaxed)).await;
+        assert!(current.is_some());
+        assert!(lock.try_lock().is_err());
+        drop(current);
+        assert!(lock.try_lock().is_ok());
+    }
+}
+
 #[derive(Clone)]
 pub struct Backend {
     rt: Arc<Runtime>,
@@ -1118,6 +1195,8 @@ pub struct Backend {
     /// Whether the signed-in account has Premium; checked once per sign-in. A failed
     /// check is retried no sooner than `PREMIUM_RETRY` later.
     premium: Arc<tokio::sync::Mutex<Result<bool, Option<std::time::Instant>>>>,
+    /// Serializes session changes, cleanup and login-state notifications.
+    session_change: Arc<tokio::sync::Mutex<()>>,
     /// High quality: with Premium, every song goes through the signed-in web player
     /// for its 256 kbps stream instead of the anonymous 128 kbps one.
     hq: Arc<std::sync::atomic::AtomicBool>,
@@ -1160,7 +1239,7 @@ impl Backend {
         {
             log::warn!("proxy relay: {e:#}");
         }
-        let backend = Self { rt: Arc::new(rt), api, tx, audio, wake, prefetched: Default::default(), staged: Default::default(), current: Default::default(), data_dir, lyrics, translate, jsc, premium: Arc::new(tokio::sync::Mutex::new(Err(None))), hq: Default::default(), backup_stream: Default::default(), clean: Default::default(), visionos_hls: Default::default(), songs: Default::default(), batch: Default::default() };
+        let backend = Self { rt: Arc::new(rt), api, tx, audio, wake, prefetched: Default::default(), staged: Default::default(), current: Default::default(), data_dir, lyrics, translate, jsc, premium: Arc::new(tokio::sync::Mutex::new(Err(None))), session_change: Default::default(), hq: Default::default(), backup_stream: Default::default(), clean: Default::default(), visionos_hls: Default::default(), songs: Default::default(), batch: Default::default() };
         backend.keep_signed_in();
         Ok(backend)
     }
@@ -1192,6 +1271,7 @@ impl Backend {
         // Several requests answered at once ask together; one check is enough.
         static CHECKING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
         let Ok(_one) = CHECKING.try_lock() else { return };
+        let epoch = self.api.epoch();
         if self.api.account().is_none() {
             return;
         }
@@ -1201,10 +1281,16 @@ impl Backend {
         // page), and a refused rotation alone isn't proof either: the clients whose
         // sessions last never sign out on their own.
         for attempt in 0..2 {
+            if self.api.epoch() != epoch {
+                return;
+            }
             if let Err(e) = self.api.rotate().await {
                 log::info!("rotating cookies while checking the session: {e:#}");
             }
             let Some(account) = self.api.account() else { return };
+            if self.api.epoch() != epoch {
+                return;
+            }
             match self.api.session_from_cookie(&account.cookie).await {
                 Ok(_) => return,
                 Err(e) if e.is::<ytmapi::NotSignedIn>() => {
@@ -1220,9 +1306,15 @@ impl Backend {
                 }
             }
         }
+        // Recheck under the same lock as sign-in, sign-out and channel changes.
+        // Do not delete a newer session or send it an old signed-out notification.
+        let Some(_change) = lock_session_epoch(&self.session_change, epoch, || self.api.epoch()).await else { return };
         log::warn!("signed-in session no longer valid");
-        self.forget_session().await;
+        let cleanup_ok = self.forget_session().await;
         let _ = self.tx.send(Resp::LoggedIn(false));
+        if !cleanup_ok {
+            let _ = self.tx.send(Resp::Error("Signed out locally; credential cleanup incomplete".into()));
+        }
         let _ = self.tx.send(Resp::Error(crate::tr!("backend-session-expired").to_owned()));
         self.wake();
     }
@@ -1230,6 +1322,7 @@ impl Backend {
     /// Act as another of the account's channels. Not while likes of a selection or a
     /// transfer are running: they'd go on as the new channel.
     async fn switch_channel(&self, page_id: Option<String>, epoch: u64) -> anyhow::Result<u64> {
+        let _change = self.session_change.lock().await;
         let _likes = LIKES.try_lock().map_err(|_| anyhow::anyhow!(crate::tr!("backend-channel-wait-likes")))?;
         // A Premium check running now is for the old channel: let it finish, then forget it.
         let mut premium = self.premium.lock().await;
@@ -1241,11 +1334,13 @@ impl Backend {
         Ok(epoch)
     }
 
-    async fn forget_session(&self) {
-        self.api.sign_out();
+    // Caller holds session_change through cleanup and notification.
+    async fn forget_session(&self) -> bool {
+        let removed = self.api.sign_out().is_ok();
         *self.premium.lock().await = Err(None);
         let profile = self.login_profile();
-        let _ = tokio::task::spawn_blocking(move || crate::login::forget(&profile)).await;
+        let profile_removed = tokio::task::spawn_blocking(move || crate::login::forget(&profile)).await.unwrap_or(false);
+        removed && profile_removed
     }
 
     pub fn api(&self) -> Arc<ytmapi::Api> {
@@ -1287,6 +1382,20 @@ impl Backend {
         };
         let kept = match &req {
             Req::DownloadMany { kept, .. } => kept.clone(),
+            _ => None,
+        };
+        // A failed or discarded metadata request still needs a terminal reply
+        // to release the matching import UI. Ordinary link opens are unaffected.
+        let local_song = match &req {
+            Req::Link { link, to: LinkUse::LocalImport(round) } => Some((link.clone(), *round)),
+            _ => None,
+        };
+        let local_copy = match &req {
+            Req::CopyLocalPlaylist { round, epoch, .. } => Some((*round, *epoch)),
+            _ => None,
+        };
+        let local_round = match &req {
+            Req::LocalPlaylist { round, .. } => Some(*round),
             _ => None,
         };
         let collection = match &req {
@@ -1362,6 +1471,24 @@ impl Backend {
                 && !matches!(resp, Some(Resp::ArtistReleases { .. }))
             {
                 let _ = this.tx.send(Resp::ArtistReleases { id, asked, shelf, page: None });
+                this.wake();
+            }
+            if let Some((round, epoch)) = local_copy
+                && !matches!(resp, Some(Resp::LocalPlaylistCopied { .. }))
+            {
+                let _ = this.tx.send(Resp::LocalPlaylistCopied { round, epoch, id: None, complete: false });
+                this.wake();
+            }
+            if let Some(round) = local_round
+                && !matches!(resp, Some(Resp::LocalPlaylist { .. }))
+            {
+                let _ = this.tx.send(Resp::LocalPlaylist { round, found: Err("Could not read playlist".to_owned()) });
+                this.wake();
+            }
+            if let Some((link, round)) = local_song
+                && let Some(failure) = local_song_failure(link, round, resp.as_ref())
+            {
+                let _ = this.tx.send(failure);
                 this.wake();
             }
             let radio_failed = radio_ask.filter(|_| !matches!(resp, Some(Resp::Radio { .. })));
@@ -1440,13 +1567,17 @@ impl Backend {
         }
     }
 
-    /// A request answered before this returns (or given up on after a few seconds), its
-    /// answer dropped: for the app closing, which can't wait for one.
+    /// Settle an Undo before closing, signing out or switching channels. Keep the
+    /// bounded wait, but deliver the result while the UI can still handle it.
     pub fn request_now(&self, req: Req) {
         let what = req.name();
-        // In the runtime: a timeout made outside it panics.
-        if self.rt.block_on(async { tokio::time::timeout(std::time::Duration::from_secs(3), self.handle(req)).await }).is_err() {
-            log::warn!("{what}: no answer before closing");
+        let epoch = self.api.epoch();
+        // In the runtime: a timeout made outside it panics. Never retry a mutation
+        // on timeout: the server might already have applied it.
+        let reply = self.rt.block_on(wait_for_settlement(what, std::time::Duration::from_secs(3), self.handle(req)));
+        if let Some(resp) = reply.filter(|_| self.api.epoch() == epoch) {
+            let _ = self.tx.send(resp);
+            self.wake();
         }
     }
 
@@ -1491,6 +1622,14 @@ impl Backend {
                     Resp::ArtistReleases { id, asked, shelf, page: page.ok() }
                 },
                 Req::Library => self.library().await?,
+                Req::LocalPlaylist { id, round, epoch, cancel } => {
+                    let found = match tokio::time::timeout(std::time::Duration::from_secs(180),
+                        self.local_playlist(&id, epoch, &cancel)).await {
+                        Ok(Ok(c)) => Ok(Box::new(c)),
+                        _ => Err("Could not read the complete playlist (cancelled, unavailable, or limit reached)".to_owned()),
+                    };
+                    Resp::LocalPlaylist { round, found }
+                },
                 Req::History => Resp::History(ytm::history(api).await?),
                 Req::Uploads => Resp::Uploads(ytm::uploads(api).await?),
                 Req::Account => {
@@ -1624,9 +1763,22 @@ impl Backend {
                     Resp::Radio { seed, tracks, smart, ask }
                 }
                 Req::Link { link, to } => {
-                    let found = match self.follow(&link, to, me).await {
+                    let result = if matches!(to, LinkUse::LocalImport(_)) {
+                        match tokio::time::timeout(std::time::Duration::from_secs(45),
+                            self.follow(&link, to, me)).await
+                        {
+                            Ok(result) => result,
+                            Err(_) => Err(anyhow::anyhow!("local song metadata request timed out")),
+                        }
+                    } else {
+                        self.follow(&link, to, me).await
+                    };
+                    let found = match result {
                         Ok(Some(to)) => Ok(to),
                         Ok(None) => Err(crate::tr!("link-not-found").to_owned()),
+                        Err(_) if matches!(to, LinkUse::LocalImport(_)) => {
+                            Err("Could not read song metadata".to_owned())
+                        }
                         Err(e) => {
                             log::warn!("{what} failed: {e:#}");
                             Err(if !unreachable(&e) {
@@ -1736,6 +1888,32 @@ impl Backend {
                         log::warn!("removing rating of {video_id}: {e:#}");
                     }
                     Resp::RatingRemoved { video_id, was_disliked, ok: result.is_ok() }
+                }
+                Req::CopyLocalPlaylist { title, video_ids, epoch, round } => {
+                    let (id, complete) = async {
+                        let Some(_change) = lock_session_epoch(&self.session_change, epoch, || api.epoch()).await else { return (None, false) };
+                        if !self.is_logged_in() || !valid_local_copy(&title, &video_ids) {
+                            return (None, false);
+                        }
+                        let mut chunks = video_ids.chunks(100);
+                        let Some(first) = chunks.next() else { return (None, false) };
+                        let id = tokio::time::timeout(std::time::Duration::from_secs(30),
+                            ytm::create_playlist_with(api, &title, first)).await.ok().and_then(Result::ok)
+                            .filter(|id| id.starts_with("PL") && local_import_id(id));
+                        let Some(id) = id else { return (None, false) };
+                        // Stop on any unconfirmed batch. Never recreate or retry it automatically.
+                        for chunk in chunks {
+                            if api.epoch() != epoch || !self.is_logged_in() || api.limited() {
+                                return (Some(id), false);
+                            }
+                            if !matches!(tokio::time::timeout(std::time::Duration::from_secs(15),
+                                ytm::add_videos(api, &id, chunk, ytm::Duplicates::Add)).await, Ok(Ok(true))) {
+                                return (Some(id), false);
+                            }
+                        }
+                        (Some(id), true)
+                    }.await;
+                    Resp::LocalPlaylistCopied { round, epoch, id, complete }
                 }
                 Req::CreatePlaylist { title, video_ids } => {
                     let id = match video_ids.as_slice() {
@@ -1855,15 +2033,24 @@ impl Backend {
                     Resp::Subscribed { channel_id, on, ok: result.is_ok() }
                 }
                 Req::SetCookie(input) => {
+                    let _change = self.session_change.lock().await;
                     self.set_cookie(&input).await?;
                     *self.premium.lock().await = Err(None);
                     self.warm_signed_in();
                     log::info!("signed in");
-                    Resp::LoggedIn(true)
+                    // Send while locked; the outer request task can finish out of order.
+                    let _ = self.tx.send(Resp::LoggedIn(true));
+                    self.wake();
+                    return Ok(None);
                 }
                 Req::Logout => {
-                    self.forget_session().await;
-                    Resp::LoggedIn(false)
+                    let _change = self.session_change.lock().await;
+                    if !self.forget_session().await {
+                        let _ = self.tx.send(Resp::Error("Signed out locally; credential cleanup incomplete".into()));
+                    }
+                    let _ = self.tx.send(Resp::LoggedIn(false));
+                    self.wake();
+                    return Ok(None);
                 }
                 Req::Reachable => Resp::Reachable(ytmapi::reachable(&self.http()).await),
             }))
@@ -2151,17 +2338,19 @@ impl Backend {
     async fn set_cookie(&self, cookie: &str) -> anyhow::Result<()> {
         let cookie = cookie.trim();
         anyhow::ensure!(!cookie.is_empty(), "no youtube.com cookies found");
-        let session = self.api.session_from_cookie(cookie).await.inspect_err(|e| {
-            // Names only, never values: enough to see whether SAPISID etc. arrived.
-            let names: Vec<&str> = cookie.split(';').filter_map(|kv| kv.trim().split('=').next()).take(40).collect();
-            log::warn!("cookie sign-in rejected: {e:#}; cookie names: {names:?}");
+        let session = self.api.session_from_cookie(cookie).await.map_err(|_| {
+            log::warn!("cookie sign-in rejected");
+            anyhow::anyhow!("YouTube sign-in could not be verified")
         })?;
-        self.api.sign_in(session);
         // The sign-in window's copy of the session would go stale as the app takes new
         // cookies, and opening it again would show Google the old ones, which it treats
         // as stolen and signs the session out. Keep only the app's copy.
         let profile = self.login_profile();
-        let _ = tokio::task::spawn_blocking(move || crate::login::forget(&profile)).await;
+        anyhow::ensure!(tokio::task::spawn_blocking(move || crate::login::forget(&profile)).await.unwrap_or(false), "Could not clear sign-in browser profile");
+        if !self.api.sign_in(session) {
+            let _ = self.tx.send(Resp::LoggedIn(false));
+            anyhow::bail!("Could not securely save the sign-in session");
+        }
         Ok(())
     }
 
@@ -3193,15 +3382,53 @@ impl Backend {
 
     /// Send a playlist's first page right away, then each next page as it arrives
     /// (YouTube takes about half a second per page of 100). The last one is returned.
+    /// A separate bounded read, not a UI collection load. Do not commit partial lists.
+    async fn local_playlist(&self, id: &str, epoch: u64, cancel: &AtomicBool) -> anyhow::Result<Collection> {
+        let current = || self.api.epoch() == epoch && self.is_logged_in() && !cancel.load(Ordering::Acquire);
+        anyhow::ensure!((local_import_id(id) || local_album_id(id)) && current(), "invalid or cancelled local import");
+        if local_album_id(id) {
+            let album = ytm::album(&self.api, id).await?;
+            anyhow::ensure!(current() && album.id == id && album.is_album
+                && !album.tracks.is_empty() && album.tracks.len() <= 20_000, "invalid or cancelled album import");
+            return Ok(album);
+        }
+        let (mut list, mut token, _) = ytm::playlist_start(&self.api, id, true, None).await?;
+        anyhow::ensure!(current() && !list.is_album, "local import no longer current");
+        let mut seen = HashSet::new();
+        while let Some(next) = token.take() {
+            anyhow::ensure!(current() && list.tracks.len() <= 20_000, "local import cancelled or too large");
+            check_local_continuation(&mut seen, &next)?;
+            let (tracks, _, more) = ytm::playlist_more(&self.api, &next, true).await?;
+            // An empty continuation may mean the parser no longer understands the reply.
+            check_local_page(tracks.len(), more.as_deref())?;
+            anyhow::ensure!(current(), "local import no longer current");
+            anyhow::ensure!(list.tracks.len().saturating_add(tracks.len()) <= 20_000, "local import too large");
+            list.tracks.extend(tracks);
+            token = more;
+        }
+        anyhow::ensure!(current() && list.tracks.len() <= 20_000, "local import cancelled or too large");
+        // Empty lists are left alone rather than accepting an unrecognized signed-out reply.
+        anyhow::ensure!(!list.tracks.is_empty(), "no available songs");
+        Ok(list)
+    }
+
     async fn stream_playlist(&self, id: String, load: u64, me: bool) -> anyhow::Result<Resp> {
         let (c, mut token, limit) = ytm::playlist_start(&self.api, &id, me, None).await?;
         let mut have = c.tracks.len();
+        let strict = local_import_id(&id);
+        let mut seen = HashSet::new();
         let mut resp = Resp::Collection { load, c, more: token.is_some() && have < limit };
         while let Some(t) = token.take().filter(|_| have < limit) {
             let _ = self.tx.send(resp);
             self.wake();
-            // Failing here, the page keeps what came.
+            // Failing here, the page keeps what came, but cannot be imported as complete.
+            if strict {
+                check_local_continuation(&mut seen, &t)?;
+            }
             let (mut tracks, mut set_ids, next) = ytm::playlist_more(&self.api, &t, me).await?;
+            if strict {
+                check_local_page(tracks.len(), next.as_deref())?;
+            }
             tracks.truncate(limit - have);
             set_ids.truncate(limit - have);
             have += tracks.len();
@@ -3324,6 +3551,105 @@ fn popular_new_albums(albums: &[Card], ranked_artists: &[String], preferred_arti
 }
 
 /// "Episodes for later" is listed even when empty; hide it then.
+/// Return a sanitized terminal failure if the request panicked, was dropped as
+/// stale, or returned something other than the matching local-song reply.
+fn local_song_failure(link: Link, round: u64, resp: Option<&Resp>) -> Option<Resp> {
+    if matches!(resp, Some(Resp::Link { to: LinkUse::LocalImport(asked), .. }) if *asked == round) {
+        return None;
+    }
+    Some(Resp::Link { link, to: LinkUse::LocalImport(round),
+        found: Err("Could not read song metadata".to_owned()) })
+}
+
+#[cfg(test)]
+mod local_song_reply_tests {
+    use super::*;
+
+    #[test]
+    fn missing_or_unrelated_reply_ends_only_the_requested_local_import() {
+        let link = Link::Song { id: "abcdefghijk".into(), list: None, start: None };
+        let failure = local_song_failure(link.clone(), 8, None).unwrap();
+        assert!(matches!(&failure, Resp::Link {
+            link: returned, to: LinkUse::LocalImport(8), found: Err(_)
+        } if returned == &link));
+        assert!(local_song_failure(link.clone(), 8, Some(&failure)).is_none());
+        assert!(local_song_failure(link, 9, Some(&failure)).is_some());
+    }
+}
+
+// Both the explicit batch reader and the ordinary page used for single-list
+// imports must reject incomplete or cyclic continuations. Never treat an
+// unexpected empty page as a successful end of a list.
+const LOCAL_MAX_PAGES: usize = 250;
+
+fn check_local_continuation(seen: &mut HashSet<String>, token: &str) -> anyhow::Result<()> {
+    anyhow::ensure!(seen.len() < LOCAL_MAX_PAGES && !token.is_empty()
+        && seen.insert(token.to_owned()), "invalid or excessive playlist continuation");
+    Ok(())
+}
+
+fn check_local_page(tracks: usize, next: Option<&str>) -> anyhow::Result<()> {
+    anyhow::ensure!(tracks > 0 && next != Some(""), "incomplete playlist response");
+    Ok(())
+}
+
+#[cfg(test)]
+mod local_continuation_tests {
+    use super::*;
+
+    #[test]
+    fn local_continuation_rejects_empty_repeated_and_excessive_tokens() {
+        let mut seen = HashSet::new();
+        assert!(check_local_continuation(&mut seen, "").is_err());
+        assert!(check_local_continuation(&mut seen, "page-a").is_ok());
+        assert!(check_local_continuation(&mut seen, "page-b").is_ok());
+        assert!(check_local_continuation(&mut seen, "page-a").is_err());
+        for i in 2..LOCAL_MAX_PAGES {
+            assert!(check_local_continuation(&mut seen, &format!("page-{i}")).is_ok());
+        }
+        assert!(check_local_continuation(&mut seen, "overflow").is_err());
+    }
+
+    #[test]
+    fn local_continuation_requires_real_rows_even_on_the_last_page() {
+        assert!(check_local_page(0, None).is_err());
+        assert!(check_local_page(0, Some("next")).is_err());
+        assert!(check_local_page(1, Some("")).is_err());
+        assert!(check_local_page(1, Some("next")).is_ok());
+        assert!(check_local_page(1, None).is_ok());
+    }
+}
+
+pub(crate) fn local_album_id(id: &str) -> bool {
+    id.starts_with("MPRE") && id.len() > 4 && id.len() <= 128
+        && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+/// Only music playlists and the two explicitly supported account collections.
+pub(crate) fn valid_local_copy(title: &str, ids: &[String]) -> bool {
+    !title.trim().is_empty() && title.chars().count() <= 256
+        && !title.chars().any(|c| c.is_control() || matches!(c, '<' | '>'))
+        && (1..=1000).contains(&ids.len())
+        && ids.iter().all(|id| id.len() == 11 && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')))
+}
+
+#[cfg(test)]
+#[test]
+fn local_copy_rejects_invalid_or_oversized_requests() {
+    let ids = vec!["abcdefghijk".to_owned(); 1000];
+    assert!(valid_local_copy("Music", &ids));
+    assert!(!valid_local_copy("Music", &[]));
+    assert!(!valid_local_copy("Music", &vec!["abcdefghijk".to_owned(); 1001]));
+    assert!(!valid_local_copy("<>", &ids));
+    assert!(!valid_local_copy("Music", &["invalid".to_owned()]));
+}
+
+pub(crate) fn local_import_id(id: &str) -> bool {
+    id == "LM" || id == ytm::LIBRARY_SONGS
+        || (id.starts_with("PL") && id.len() > 2 && id.len() <= 128
+            && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')))
+}
+
 fn saved_playlist_visible(card: &Card) -> bool {
     // Digits however they're written around ("12 episodes", "12集").
     card.target != Target::Playlist("SE".into()) || card.subtitle.split(|c: char| !c.is_ascii_digit()).any(|w| w.parse::<u64>().is_ok_and(|n| n > 0))

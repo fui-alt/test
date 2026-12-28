@@ -28,13 +28,12 @@ async fn checked(resp: reqwest::Response) -> anyhow::Result<reqwest::Response> {
     if status.is_success() {
         return Ok(resp);
     }
-    let body = resp.text().await.unwrap_or_default();
-    Err(status_error(status, &body))
+    Err(status_error(status, ""))
 }
 
 fn status_error(status: reqwest::StatusCode, body: &str) -> anyhow::Error {
-    let said: String = body.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(300).collect();
-    anyhow::anyhow!("HTTP {status}{}", if said.is_empty() { String::new() } else { format!(": {said}") })
+    let _ = body;
+    anyhow::anyhow!("HTTP {status}")
 }
 
 /// Whether an upload failed because the account already has that file: YouTube's upload
@@ -95,6 +94,17 @@ const VAULT: &str = "google session";
 const FILE: &str = "account.json";
 /// Where versions up to 0.2.11 kept the session (rustypipe's cache).
 const LEGACY: &str = "rustypipe_cache.json";
+// Keep local logout effective even when the credential store cannot delete a secret.
+const SIGNED_OUT: &str = "google-signed-out";
+
+/// Only first-party HTTPS endpoints may receive the session headers.
+fn trusted_session_url(url: &Url) -> bool {
+    url.scheme() == "https"
+        && url.port_or_known_default() == Some(443)
+        && url.username().is_empty()
+        && url.password().is_none()
+        && matches!(url.host_str(), Some("music.youtube.com" | "www.youtube.com" | "youtube.com" | "upload.youtube.com"))
+}
 
 impl Session {
     pub fn new(cookie: String, session_index: u32, page_id: Option<String>) -> Self {
@@ -127,19 +137,25 @@ impl Session {
 
     /// `None` when signed out. A session saved by an older version is carried over.
     pub fn load(data_dir: &Path) -> Option<Self> {
+        if data_dir.join(SIGNED_OUT).try_exists().unwrap_or(true) {
+            if Self::remove(data_dir).is_err() {
+                log::warn!("signed-out session cleanup remains incomplete");
+            }
+            return None;
+        }
         if let Some(mut s) = crate::vault::get(VAULT, data_dir).and_then(|b| serde_json::from_slice::<Self>(&b).ok()) {
             if s.add_cache_id() {
                 s.save(data_dir);
             }
             // No plain copy may outlive the move (an interrupted one, or an older version run since).
-            Self::forget_plain(data_dir);
+            if Self::forget_plain(data_dir).is_err() { log::warn!("legacy session cleanup incomplete"); }
             return Some(s);
         }
         if let Some(mut s) = std::fs::read(data_dir.join(FILE)).ok().and_then(|b| serde_json::from_slice::<Self>(&b).ok()) {
             s.add_cache_id();
             // Only delete the plain copies once the credential store has it.
             if s.save(data_dir) {
-                Self::forget_plain(data_dir);
+                if Self::forget_plain(data_dir).is_err() { log::warn!("legacy session cleanup incomplete"); }
                 log::info!("signed-in session moved into the credential store");
             }
             return Some(s);
@@ -149,8 +165,8 @@ impl Session {
         let index = auth["session_index"].as_u64().or_else(|| auth["session_index"].as_str()?.parse().ok()).unwrap_or(0);
         let s = Self::new(auth["cookie"].as_str()?.to_owned(), index as u32, auth["channel_syncid"].as_str().map(str::to_owned));
         log::info!("signed-in session carried over from the previous version");
-        if s.save(data_dir) {
-            Self::forget_plain(data_dir);
+        if s.save(data_dir) && Self::forget_plain(data_dir).is_err() {
+            log::warn!("legacy session cleanup incomplete");
         }
         Some(s)
     }
@@ -166,22 +182,57 @@ impl Session {
         }
     }
 
-    /// Sign out: forget the session, including an older version's copy of it.
-    pub fn remove(data_dir: &Path) {
-        crate::vault::delete(VAULT, data_dir);
-        Self::forget_plain(data_dir);
+    /// A new explicit sign-in may clear the logout marker only after the new
+    /// session is saved and the legacy copies are gone.
+    pub fn save_for_login(&self, data_dir: &Path) -> bool {
+        let result = (|| -> anyhow::Result<()> {
+            Self::mark_signed_out(data_dir)?;
+            anyhow::ensure!(self.save(data_dir), "credential save failed");
+            Self::forget_plain(data_dir)?;
+            std::fs::remove_file(data_dir.join(SIGNED_OUT))?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = Self::remove(data_dir);
+        }
+        result.is_ok()
     }
 
-    /// Remove the plain-text copies older versions kept.
-    fn forget_plain(data_dir: &Path) {
-        let _ = std::fs::remove_file(data_dir.join(FILE));
+    fn mark_signed_out(data_dir: &Path) -> std::io::Result<()> {
+        std::fs::create_dir_all(data_dir)?;
+        std::fs::write(data_dir.join(SIGNED_OUT), b"")
+    }
+
+    /// Keep the profile signed out, even if credential or legacy file cleanup fails.
+    pub fn remove(data_dir: &Path) -> anyhow::Result<()> {
+        let marker = Self::mark_signed_out(data_dir);
+        let vault = crate::vault::delete_checked(VAULT, data_dir);
+        let plain = Self::forget_plain(data_dir);
+        marker?;
+        vault?;
+        plain?;
+        Ok(())
+    }
+
+    /// Remove old plaintext copies, retaining unrelated cached client metadata.
+    fn forget_plain(data_dir: &Path) -> anyhow::Result<()> {
+        let file = match std::fs::remove_file(data_dir.join(FILE)) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+        };
         let legacy = data_dir.join(LEGACY);
-        if let Some(mut cache) = std::fs::read(&legacy).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-            && let Some(obj) = cache.as_object_mut().filter(|o| o.contains_key("auth_cookie"))
-        {
+        let cache = match std::fs::read(&legacy) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(file?),
+            Err(e) => return Err(e.into()),
+        };
+        let mut cache: Value = serde_json::from_slice(&cache)?;
+        if let Some(obj) = cache.as_object_mut().filter(|o| o.contains_key("auth_cookie")) {
             obj.remove("auth_cookie");
-            let _ = std::fs::write(&legacy, serde_json::to_vec(&cache).unwrap_or_default());
+            std::fs::write(&legacy, serde_json::to_vec(&cache)?)?;
         }
+        Ok(file?)
     }
 
     fn get(&self, name: &str) -> Option<&str> {
@@ -205,9 +256,15 @@ impl Session {
 
     /// Add the signed-in headers for a request to `origin`.
     pub fn sign(&self, req: reqwest::RequestBuilder, origin: &str) -> anyhow::Result<reqwest::RequestBuilder> {
+        let request = req.try_clone().ok_or_else(|| anyhow::anyhow!("cannot validate signed request"))?.build().map_err(reqwest::Error::without_url)?;
+        anyhow::ensure!(trusted_session_url(request.url()), "untrusted signed request destination");
+        let mut cookie = reqwest::header::HeaderValue::from_str(&self.cookie).map_err(|_| anyhow::anyhow!("invalid session header"))?;
+        cookie.set_sensitive(true);
+        let mut auth = reqwest::header::HeaderValue::from_str(&self.authorization(origin)?).map_err(|_| anyhow::anyhow!("invalid authorization header"))?;
+        auth.set_sensitive(true);
         let mut req = req
-            .header("Cookie", &self.cookie)
-            .header("Authorization", self.authorization(origin)?)
+            .header("Cookie", cookie)
+            .header("Authorization", auth)
             .header("X-Goog-AuthUser", self.session_index.to_string());
         if let Some(p) = &self.page_id {
             req = req.header("X-Goog-PageId", p);
@@ -259,20 +316,22 @@ impl Session {
     /// Google no longer knows the session.
     pub async fn rotate(&self, http: &reqwest::Client) -> anyhow::Result<Vec<String>> {
         const ACCOUNTS: &str = "https://accounts.youtube.com";
+        let mut cookie = reqwest::header::HeaderValue::from_str(&self.cookie).map_err(|_| anyhow::anyhow!("invalid session header"))?;
+        cookie.set_sensitive(true);
         let resp = http
             .post(format!("{ACCOUNTS}/RotateCookies"))
             .header("User-Agent", UA)
             .header("Origin", ACCOUNTS)
             .header("Content-Type", "application/json")
-            .header("Cookie", &self.cookie)
+            .header("Cookie", cookie)
             .body(r#"[000,"-0000000000000000000"]"#)
             .timeout(std::time::Duration::from_secs(15))
             .send()
-            .await?;
+            .await.map_err(reqwest::Error::without_url)?;
         if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
             anyhow::bail!(Revoked);
         }
-        Ok(resp.error_for_status()?.headers().get_all("set-cookie").iter().filter_map(|c| c.to_str().ok().map(str::to_owned)).collect())
+        Ok(resp.error_for_status().map_err(reqwest::Error::without_url)?.headers().get_all("set-cookie").iter().filter_map(|c| c.to_str().ok().map(str::to_owned)).collect())
     }
 
     /// The `Set-Cookie` lines collected since the last call.
@@ -512,6 +571,16 @@ fn is_opus(format: &Value) -> bool {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn signed_destinations_are_restricted() {
+        for url in ["https://music.youtube.com/", "https://www.youtube.com/", "https://upload.youtube.com/"] {
+            assert!(trusted_session_url(&Url::parse(url).unwrap()));
+        }
+        for url in ["http://music.youtube.com/", "https://music.youtube.com.evil.example/", "https://music.youtube.com:444/", "https://user@music.youtube.com/", "https://example.org/"] {
+            assert!(!trusted_session_url(&Url::parse(url).unwrap()));
+        }
+    }
+
+    #[test]
     fn a_conflict_reads_as_already_uploaded() {
         assert!(already_uploaded(&status_error(reqwest::StatusCode::CONFLICT, "")));
         assert!(!already_uploaded(&status_error(reqwest::StatusCode::BAD_REQUEST, "")));
@@ -623,9 +692,15 @@ mod tests {
         assert_eq!(Session::load(&dir).unwrap().cookie, s.cookie);
         assert!(!dir.join(FILE).exists());
 
-        Session::remove(&dir);
+        Session::remove(&dir).unwrap();
         assert!(Session::load(&dir).is_none());
         assert!(crate::vault::get(VAULT, &dir).is_none());
+        // A leftover credential or old file cannot resurrect a signed-out session.
+        assert!(s.save(&dir));
+        assert!(Session::load(&dir).is_none());
+        assert!(s.save_for_login(&dir));
+        assert!(Session::load(&dir).is_some());
+        Session::remove(&dir).unwrap();
         let left: Value = serde_json::from_slice(&std::fs::read(dir.join(LEGACY)).unwrap()).unwrap();
         assert!(left.get("auth_cookie").is_none() && left.get("clients").is_some());
         let _ = std::fs::remove_dir_all(&dir);
